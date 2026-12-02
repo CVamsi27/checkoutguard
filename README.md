@@ -19,6 +19,7 @@ Every Money-Path Audit launches headless Chromium across **Desktop (`1280×800`)
 
 ```
 checkoutguard/
+├── docs/                        # Product, architecture, API, security, roadmap & GTM suite
 ├── src/
 │   ├── shared/types.ts          # Shared TypeScript contracts
 │   ├── server/
@@ -107,6 +108,26 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+## Documentation & Full Plan
+
+CheckoutGuard `v0.1.0` ships today as a functional single-node starter (Hono + React 19 + `node:sqlite` + synchronous headless Chromium + local PNG artifacts + opt-in scheduler). The full engineering, security, and go-to-market plan from `v0.1` starter to `v1.0` / `v1.5` / `v2.0` production SaaS lives in [`docs/`](./docs/01-product-spec.md):
+
+| Document | Focus |
+| --- | --- |
+| [01 — Product Specification & User Flows](./docs/01-product-spec.md) | Target personas, competitive wedge vs UptimeRobot/Better Stack/Checkly/Datadog/PageCrawl, scoring rubric, user flows & non-goals |
+| [02 — System Architecture & ADRs](./docs/02-architecture.md) | `v0.1` single-process vs `v1.0` decoupled API/Worker/R2/SSE architecture, ADRs & failure-mode matrix |
+| [03 — Data Model & Full API Contract](./docs/03-data-and-api.md) | Verified `v0.1` SQLite DDL, target `v1.0+` Postgres DDL with RLS, complete HTTP API reference & SSE/webhook contracts |
+| [04 — Security, Hardening & Ops Runbook](./docs/04-security-and-ops.md) | DNS-rebinding/redirect SSRF gaps & 4-layer defenses, Turnstile/DoS controls, deployment topology, SLIs/SLOs & runbooks |
+| [05 — Phased Implementation Roadmap](./docs/05-roadmap.md) | Phase 1–4 execution plan (queue/pool/SSRF/R2 -> auth/alerts/embedded probes -> Stripe/heartbeat -> multi-region/recipes) & verification gates |
+| [06 — GTM, Pricing & Unit Economics](./docs/06-gtm-and-pricing.md) | Free / `$12` Indie / `$29` Team tiers, itemized COGS math (`>81%` gross margin), viral report/badge loops & 4-week launch plan |
+
+### v0.1 Starter -> v1.0 Production Progression
+
+1. **v0.1 Starter (Current):** Zero-dependency local Node `>=24` server (`node:sqlite`, synchronous `chromium.launch`, local `data/artifacts/`, `ENABLE_SCHEDULER=true` loop, `17/17` passing tests).
+2. **Phase 1 (`v1.0-alpha`):** Decoupled Postgres `SKIP LOCKED` queue, pooled Playwright contexts, DNS-pinning + `page.route` + egress-firewalled worker SSRF protection, Cloudflare R2 storage, and `202` + SSE live progress.
+3. **Phase 2 (`v1.0-ga`):** Workspace auth + Postgres RLS, Slack/Discord/Telegram/Email + HMAC alerts, 2-strike flap confirmation + recovery, and Stripe/LemonSqueezy/Razorpay embedded checkout probes.
+4. **Phase 3–4 (`v1.5–v2.0`):** Payment webhook heartbeats, flat-rate Stripe billing quotas, US/EU/IN regional workers, and multi-step click recipes.
 
 ## License
 
