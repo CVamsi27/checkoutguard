@@ -15,6 +15,15 @@ export const MONITOR_STATUS = {
 
 export type MonitorStatus = (typeof MONITOR_STATUS)[keyof typeof MONITOR_STATUS];
 
+export const JOB_STATUS = {
+  QUEUED: "queued",
+  RUNNING: "running",
+  COMPLETED: "completed",
+  FAILED: "failed",
+} as const;
+
+export type JobStatus = (typeof JOB_STATUS)[keyof typeof JOB_STATUS];
+
 export type TriggerSource = "manual" | "monitor" | "scheduled";
 
 export type AlertStatus = "sent" | "failed";
@@ -26,6 +35,36 @@ export type CheckId =
   | "cta_mobile"
   | "pricing"
   | "checkout_handshake";
+
+export type AuditStreamStep =
+  | "queued"
+  | "desktop_started"
+  | "desktop_captured"
+  | "mobile_started"
+  | "mobile_captured"
+  | "handshake_complete"
+  | "completed"
+  | "failed";
+
+export interface AuditStreamEvent {
+  runId: string;
+  shareSlug: string;
+  jobStatus: JobStatus;
+  step: AuditStreamStep;
+  message: string;
+  timestamp: string;
+  score?: number;
+  status?: AuditStatus;
+}
+
+export interface EnqueueAuditResponse {
+  id: string;
+  shareSlug: string;
+  jobStatus: "queued";
+  targetUrl: string;
+  streamUrl: string;
+  reportUrl: string;
+}
 
 export interface AuditCheck {
   id: CheckId;
@@ -57,6 +96,7 @@ export interface AuditRun {
   monitorId: string | null;
   targetUrl: string;
   triggerSource: TriggerSource;
+  jobStatus: JobStatus;
   status: AuditStatus;
   score: number;
   durationMs: number;
@@ -65,7 +105,11 @@ export interface AuditRun {
   networkFailures: NetworkFailureEntry[];
   desktopScreenshot: string | null;
   mobileScreenshot: string | null;
+  traceArtifact: string | null;
+  errorMessage: string | null;
   shareSlug: string;
+  startedAt: string | null;
+  completedAt: string | null;
   createdAt: string;
 }
 

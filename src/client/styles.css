@@ -362,6 +362,77 @@ select {
   gap: 14px;
 }
 
+.progress-card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 16px;
+}
+
+.progress-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.step-progress {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.step-node {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.step-node.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+.step-node.done {
+  border-color: var(--pass-border);
+  background: var(--pass-soft);
+  color: #065f46;
+}
+
+.step-node.failed {
+  border-color: var(--fail-border);
+  background: var(--fail-soft);
+  color: #991b1b;
+}
+
+.step-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--surface);
+  border: 1px solid currentColor;
+  flex-shrink: 0;
+}
+
+.step-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .spinner {
   width: 22px;
   height: 22px;
@@ -726,7 +797,8 @@ select {
   .form-grid,
   .checks-grid,
   .diagnostics-grid,
-  .screenshots-grid {
+  .screenshots-grid,
+  .step-progress {
     grid-template-columns: 1fr;
   }
 }

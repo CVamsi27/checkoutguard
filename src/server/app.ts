@@ -1,26 +1,29 @@
-import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
 import type {
   AlertDelivery,
   AuditRun,
+  AuditStreamEvent,
   Monitor,
   TriggerSource,
 } from "../shared/types.ts";
 import {
+  type DnsLookupFn,
   type FetchLike,
+  resolveAndValidateUrl,
   runMoneyPathAudit,
   sendFailureAlert,
   UrlValidationError,
-  validateTargetUrl,
 } from "./auditor.ts";
 import { renderStatusBadgeSvg } from "./badge.ts";
+import { createBrowserPool, type BrowserPool } from "./browser-pool.ts";
 import {
   createAlertDelivery,
   createAuditRun,
   createMonitor,
   deleteMonitor,
+  getAuditRunById,
   getAuditRunBySlug,
   getMonitorById,
   listAlertDeliveriesByMonitor,
@@ -29,7 +32,18 @@ import {
   updateMonitorOutcome,
 } from "./db.ts";
 import { createDemoRoutes } from "./demo-targets.ts";
+import {
+  buildTerminalStreamEvent,
+  createAuditQueue,
+  SlidingWindowRateLimiter,
+  type AuditQueue,
+} from "./queue.ts";
 import { createStaticMiddleware } from "./static.ts";
+import {
+  ArtifactValidationError,
+  createLocalArtifactStorage,
+  type ArtifactStorage,
+} from "./storage.ts";
 
 export interface CreateAppOptions {
   db: DatabaseSync;
@@ -37,14 +51,38 @@ export interface CreateAppOptions {
   allowLocalhost?: boolean;
   fetcher?: FetchLike;
   distDir?: string;
+  queue?: AuditQueue;
+  storage?: ArtifactStorage;
+  browserPool?: BrowserPool;
+  rateLimitPerIp?: number;
+  rateLimitWindowMs?: number;
+  dnsLookup?: DnsLookupFn;
 }
 
-const ARTIFACT_BASENAME_RE = /^[a-zA-Z0-9._-]+\.png$/;
+export interface ManagedHonoApp extends Hono {
+  close: () => Promise<void>;
+}
 
 function cleanOptionalText(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function resolveClientIp(req: Request): string {
+  const cfIp = req.headers.get("cf-connecting-ip")?.trim();
+  if (cfIp) return cfIp;
+
+  const forwarded = req.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const first = forwarded.split(",")[0]?.trim();
+    if (first) return first;
+  }
+
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+
+  return "127.0.0.1";
 }
 
 export async function executeMonitorRun(params: {
@@ -54,13 +92,27 @@ export async function executeMonitorRun(params: {
   artifactsDir: string;
   allowLocalhost?: boolean;
   fetcher?: FetchLike;
+  browserPool?: BrowserPool;
+  storage?: ArtifactStorage;
+  dnsLookup?: DnsLookupFn;
+  timeoutMs?: number;
 }): Promise<{
   monitor: Monitor;
   run: AuditRun;
   alertDelivery: AlertDelivery | null;
 }> {
-  const { db, monitor, triggerSource, artifactsDir, allowLocalhost, fetcher } =
-    params;
+  const {
+    db,
+    monitor,
+    triggerSource,
+    artifactsDir,
+    allowLocalhost,
+    fetcher,
+    browserPool,
+    storage,
+    dnsLookup,
+    timeoutMs,
+  } = params;
 
   const auditResult = await runMoneyPathAudit(
     {
@@ -74,6 +126,10 @@ export async function executeMonitorRun(params: {
     {
       artifactsDir,
       allowLocalhost,
+      browserPool,
+      storage,
+      dnsLookup,
+      timeoutMs,
     },
   );
 
@@ -89,7 +145,11 @@ export async function executeMonitorRun(params: {
 
   let alertDelivery: AlertDelivery | null = null;
   if (savedRun.status === "fail" && monitor.webhookUrl) {
-    const sent = await sendFailureAlert(monitor.webhookUrl, savedRun, fetcher);
+    const sent = await sendFailureAlert(monitor.webhookUrl, savedRun, {
+      fetcher,
+      allowLocalhost,
+      dnsLookup,
+    });
     alertDelivery = createAlertDelivery(db, {
       runId: savedRun.id,
       webhookUrl: monitor.webhookUrl,
@@ -106,11 +166,51 @@ export async function executeMonitorRun(params: {
   };
 }
 
-export function createApp(options: CreateAppOptions): Hono {
-  const app = new Hono();
-  const { db, allowLocalhost, fetcher, distDir } = options;
+export function createApp(options: CreateAppOptions): ManagedHonoApp {
+  const app = new Hono() as ManagedHonoApp;
+  const { db, allowLocalhost, fetcher, distDir, dnsLookup } = options;
   const artifactsDir = path.resolve(options.artifactsDir);
-  fs.mkdirSync(artifactsDir, { recursive: true });
+
+  const storage = options.storage ?? createLocalArtifactStorage(artifactsDir);
+
+  const ownedBrowserPool = options.browserPool
+    ? null
+    : options.queue
+      ? null
+      : createBrowserPool({
+          maxConcurrent: Number(process.env.MAX_CONCURRENT_AUDITS) || 2,
+          maxUsesPerBrowser: Number(process.env.MAX_USES_PER_BROWSER) || 100,
+        });
+  const browserPool = options.browserPool ?? ownedBrowserPool ?? undefined;
+
+  const ownedQueue = options.queue
+    ? null
+    : createAuditQueue({
+        db,
+        artifactsDir,
+        storage,
+        browserPool,
+        allowLocalhost,
+        fetcher,
+        dnsLookup,
+      });
+  const queue = options.queue ?? ownedQueue!;
+
+  const envRateLimit = Number(process.env.AUDIT_RATE_LIMIT_PER_IP);
+  const rateLimitPerIp =
+    options.rateLimitPerIp ??
+    (Number.isFinite(envRateLimit) && envRateLimit > 0 ? envRateLimit : 60);
+  const rateLimitWindowMs = options.rateLimitWindowMs ?? 10 * 60_000;
+  const rateLimiter = new SlidingWindowRateLimiter();
+
+  app.close = async () => {
+    if (ownedQueue) {
+      await ownedQueue.stop();
+    }
+    if (ownedBrowserPool) {
+      await ownedBrowserPool.close();
+    }
+  };
 
   app.get("/api/health", (c) => {
     return c.json({
@@ -121,6 +221,29 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   app.post("/api/audits", async (c) => {
+    const clientIp = resolveClientIp(c.req.raw);
+    const rate = rateLimiter.check(
+      `audit:${clientIp}`,
+      rateLimitPerIp,
+      rateLimitWindowMs,
+    );
+    if (!rate.allowed) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((rate.resetAt - Date.now()) / 1000),
+      );
+      return c.json(
+        {
+          error: "Rate limit exceeded for instant audits. Please try again shortly.",
+          resetAt: new Date(rate.resetAt).toISOString(),
+        },
+        429,
+        {
+          "Retry-After": String(retryAfterSec),
+        },
+      );
+    }
+
     let body: Record<string, unknown>;
     try {
       body = (await c.req.json()) as Record<string, unknown>;
@@ -130,7 +253,7 @@ export function createApp(options: CreateAppOptions): Hono {
 
     const rawUrl = typeof body.url === "string" ? body.url : "";
     try {
-      validateTargetUrl(rawUrl, { allowLocalhost });
+      await resolveAndValidateUrl(rawUrl, { allowLocalhost, dnsLookup });
     } catch (err) {
       const message =
         err instanceof UrlValidationError ? err.message : "Invalid target URL";
@@ -138,30 +261,171 @@ export function createApp(options: CreateAppOptions): Hono {
     }
 
     try {
-      const result = await runMoneyPathAudit(
-        {
-          url: rawUrl,
-          ctaText: cleanOptionalText(body.ctaText),
-          expectedPrice: cleanOptionalText(body.expectedPrice),
-          expectedCheckoutHost: cleanOptionalText(body.expectedCheckoutHost),
-          triggerSource: "manual",
-          monitorId: null,
-        },
-        {
-          artifactsDir,
-          allowLocalhost,
-        },
-      );
-
-      const saved = createAuditRun(db, result);
-      return c.json(saved, 201);
+      const enqueued = await queue.enqueueInstantAudit({
+        url: rawUrl,
+        ctaText: cleanOptionalText(body.ctaText),
+        expectedPrice: cleanOptionalText(body.expectedPrice),
+        expectedCheckoutHost: cleanOptionalText(body.expectedCheckoutHost),
+      });
+      return c.json(enqueued, 202);
     } catch (err) {
       if (err instanceof UrlValidationError) {
         return c.json({ error: err.message }, 400);
       }
-      const message = err instanceof Error ? err.message : "Audit failed";
+      const message = err instanceof Error ? err.message : "Failed to enqueue audit";
       return c.json({ error: message }, 500);
     }
+  });
+
+  app.get("/api/audits/:id", (c) => {
+    const id = c.req.param("id");
+    const run = getAuditRunById(db, id);
+    if (!run) {
+      return c.json({ error: "Audit run not found" }, 404);
+    }
+    return c.json(run);
+  });
+
+  app.get("/api/audits/:id/stream", (c) => {
+    const id = c.req.param("id");
+    const initialRun = getAuditRunById(db, id);
+    if (!initialRun) {
+      return c.json({ error: "Audit run not found" }, 404);
+    }
+
+    const encoder = new TextEncoder();
+    const sseHeaders = {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    };
+
+    if (
+      initialRun.jobStatus === "completed" ||
+      initialRun.jobStatus === "failed"
+    ) {
+      const payload = `data: ${JSON.stringify(buildTerminalStreamEvent(initialRun))}\n\n`;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(payload));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: sseHeaders });
+    }
+
+    let closed = false;
+    let unsubscribe: (() => void) | null = null;
+    let dbPollTimer: NodeJS.Timeout | null = null;
+    let abortHandler: (() => void) | null = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+      if (dbPollTimer) {
+        clearInterval(dbPollTimer);
+        dbPollTimer = null;
+      }
+      if (abortHandler) {
+        c.req.raw.signal.removeEventListener("abort", abortHandler);
+        abortHandler = null;
+      }
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let receivedAnyEvent = false;
+
+        const closeStream = () => {
+          if (closed) return;
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // Stream already closed
+          }
+        };
+
+        const sendEvent = (event: AuditStreamEvent) => {
+          if (closed) return;
+          receivedAnyEvent = true;
+          try {
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
+            );
+          } catch {
+            cleanup();
+            return;
+          }
+          if (
+            event.jobStatus === "completed" ||
+            event.jobStatus === "failed"
+          ) {
+            closeStream();
+          }
+        };
+
+        abortHandler = () => {
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // Ignore closed stream
+          }
+        };
+        c.req.raw.signal.addEventListener("abort", abortHandler, {
+          once: true,
+        });
+
+        unsubscribe = queue.subscribe(id, sendEvent);
+
+        if (!closed && !receivedAnyEvent) {
+          sendEvent({
+            runId: initialRun.id,
+            shareSlug: initialRun.shareSlug,
+            jobStatus: initialRun.jobStatus,
+            step:
+              initialRun.jobStatus === "running" ? "desktop_started" : "queued",
+            message:
+              initialRun.jobStatus === "running"
+                ? "Audit in progress..."
+                : "Audit queued for Playwright worker...",
+            timestamp: initialRun.startedAt ?? initialRun.createdAt,
+          });
+        }
+
+        if (!closed) {
+          dbPollTimer = setInterval(() => {
+            if (closed) return;
+            const latest = getAuditRunById(db, id);
+            if (!latest) {
+              closeStream();
+              return;
+            }
+            if (
+              latest.jobStatus === "completed" ||
+              latest.jobStatus === "failed"
+            ) {
+              sendEvent(buildTerminalStreamEvent(latest));
+            }
+          }, 250);
+          dbPollTimer.unref();
+        }
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: sseHeaders,
+    });
   });
 
   app.get("/api/reports/:slug", (c) => {
@@ -173,27 +437,32 @@ export function createApp(options: CreateAppOptions): Hono {
     return c.json(run);
   });
 
-  app.get("/api/artifacts/:filename", (c) => {
+  app.get("/api/artifacts/:filename", async (c) => {
     const filename = c.req.param("filename");
-    if (!ARTIFACT_BASENAME_RE.test(filename)) {
-      return c.json({ error: "Invalid artifact filename" }, 400);
+    let contentType: string;
+    let data: Buffer | null;
+
+    try {
+      contentType = storage.getContentType(filename);
+      data = await storage.getArtifact(filename);
+    } catch (err) {
+      if (err instanceof ArtifactValidationError) {
+        return c.json({ error: err.message }, 400);
+      }
+      const message = err instanceof Error ? err.message : "Invalid artifact path";
+      return c.json({ error: message }, 400);
     }
 
-    const resolved = path.resolve(artifactsDir, filename);
-    if (!resolved.startsWith(artifactsDir + path.sep)) {
-      return c.json({ error: "Invalid artifact path" }, 400);
-    }
-
-    if (!fs.existsSync(resolved)) {
+    if (!data) {
       return c.json({ error: "Artifact not found" }, 404);
     }
 
-    const data = fs.readFileSync(resolved);
-    return new Response(data, {
+    return new Response(new Uint8Array(data), {
       status: 200,
       headers: {
-        "content-type": "image/png",
+        "content-type": contentType,
         "cache-control": "public, max-age=3600",
+        "x-content-type-options": "nosniff",
       },
     });
   });
@@ -218,7 +487,10 @@ export function createApp(options: CreateAppOptions): Hono {
     const rawUrl = typeof body.url === "string" ? body.url : "";
     let validatedUrl: URL;
     try {
-      validatedUrl = validateTargetUrl(rawUrl, { allowLocalhost });
+      validatedUrl = await resolveAndValidateUrl(rawUrl, {
+        allowLocalhost,
+        dnsLookup,
+      });
     } catch (err) {
       const message =
         err instanceof UrlValidationError ? err.message : "Invalid monitor URL";
@@ -228,7 +500,7 @@ export function createApp(options: CreateAppOptions): Hono {
     const webhookUrl = cleanOptionalText(body.webhookUrl);
     if (webhookUrl) {
       try {
-        validateTargetUrl(webhookUrl, { allowLocalhost });
+        await resolveAndValidateUrl(webhookUrl, { allowLocalhost, dnsLookup });
       } catch (err) {
         const message =
           err instanceof UrlValidationError
@@ -284,15 +556,13 @@ export function createApp(options: CreateAppOptions): Hono {
     }
 
     try {
-      const result = await executeMonitorRun({
-        db,
-        monitor,
-        triggerSource: "monitor",
-        artifactsDir,
-        allowLocalhost,
-        fetcher,
+      const enqueued = await queue.enqueueMonitorAudit(monitor, "monitor");
+      const result = await queue.waitForRun(enqueued.id);
+      return c.json({
+        monitor: result.monitor ?? getMonitorById(db, id) ?? monitor,
+        run: result.run,
+        alertDelivery: result.alertDelivery,
       });
-      return c.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Monitor run failed";
       return c.json({ error: message }, 500);

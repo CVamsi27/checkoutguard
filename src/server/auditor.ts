@@ -1,29 +1,47 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import net from "node:net";
+import os from "node:os";
 import path from "node:path";
-import { chromium, type Page, type Response } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page, type Response } from "playwright";
 import type {
   AlertStatus,
   AuditCheck,
   AuditRun,
   AuditStatus,
+  AuditStreamStep,
   ConsoleErrorEntry,
   NetworkFailureEntry,
   TriggerSource,
 } from "../shared/types.ts";
+import type { BrowserPool } from "./browser-pool.ts";
 import { generateShareSlug } from "./db.ts";
+import {
+  attachSsrfRouteInterceptor,
+  isPrivateOrLoopbackIp,
+  redactSensitiveUrl,
+  resolveAndValidateUrl,
+  safeWebhookFetch,
+  UrlValidationError,
+  validateTargetUrl,
+  type DnsLookupFn,
+  type FetchLike,
+  type SafeWebhookFetchOptions,
+  type ValidateUrlOptions,
+} from "./ssrf.ts";
+import type { ArtifactStorage } from "./storage.ts";
 
-export class UrlValidationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "UrlValidationError";
-  }
-}
-
-export interface ValidateUrlOptions {
-  allowLocalhost?: boolean;
-}
+export {
+  isPrivateOrLoopbackIp,
+  redactSensitiveUrl,
+  resolveAndValidateUrl,
+  safeWebhookFetch,
+  UrlValidationError,
+  validateTargetUrl,
+  type DnsLookupFn,
+  type FetchLike,
+  type SafeWebhookFetchOptions,
+  type ValidateUrlOptions,
+};
 
 export interface RunAuditInput {
   url: string;
@@ -38,12 +56,14 @@ export interface RunAuditOptions {
   artifactsDir: string;
   allowLocalhost?: boolean;
   timeoutMs?: number;
+  runId?: string;
+  shareSlug?: string;
+  browserPool?: BrowserPool;
+  storage?: ArtifactStorage;
+  signal?: AbortSignal;
+  onStep?: (step: AuditStreamStep, message: string) => void;
+  dnsLookup?: DnsLookupFn;
 }
-
-export type FetchLike = (
-  input: string | URL,
-  init?: RequestInit,
-) => Promise<globalThis.Response>;
 
 export interface AlertSendResult {
   status: AlertStatus;
@@ -68,162 +88,6 @@ const CHECK_WEIGHTS = {
   pricing: 10,
   checkout_handshake: 20,
 } as const;
-
-function parseIpv4Octets(ip: string): [number, number, number, number] | null {
-  const parts = ip.split(".");
-  if (parts.length !== 4) {
-    return null;
-  }
-  const octets: number[] = [];
-  for (const part of parts) {
-    if (!/^\d+$/.test(part)) {
-      return null;
-    }
-    const num = Number(part);
-    if (num < 0 || num > 255) {
-      return null;
-    }
-    octets.push(num);
-  }
-  return [octets[0], octets[1], octets[2], octets[3]];
-}
-
-function isPrivateOrLoopbackIpv4(octets: [number, number, number, number]): boolean {
-  const [a, b] = octets;
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 127) return true; // 127.0.0.0/8
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  return false;
-}
-
-function expandIpv6Groups(rawIp: string): number[] | null {
-  const noZone = rawIp.split("%")[0].toLowerCase();
-  const [head, tail] = noZone.split("::");
-  if (noZone.split("::").length > 2) {
-    return null;
-  }
-
-  const parseSide = (side: string): number[] | null => {
-    if (!side) return [];
-    const tokens = side.split(":");
-    const groups: number[] = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (token.includes(".")) {
-        if (i !== tokens.length - 1) return null;
-        const v4 = parseIpv4Octets(token);
-        if (!v4) return null;
-        groups.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
-      } else {
-        if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
-        groups.push(Number.parseInt(token, 16));
-      }
-    }
-    return groups;
-  };
-
-  const left = parseSide(head ?? "");
-  const right = tail !== undefined ? parseSide(tail) : [];
-  if (!left || !right) {
-    return null;
-  }
-
-  if (tail === undefined) {
-    return left.length === 8 ? left : null;
-  }
-
-  const missing = 8 - (left.length + right.length);
-  if (missing < 1) {
-    return null;
-  }
-
-  return [...left, ...Array<number>(missing).fill(0), ...right];
-}
-
-function isPrivateOrLoopbackIp(hostname: string): boolean {
-  const bare = hostname.startsWith("[") && hostname.endsWith("]")
-    ? hostname.slice(1, -1)
-    : hostname;
-
-  const ipVersion = net.isIP(bare);
-  if (ipVersion === 4) {
-    const octets = parseIpv4Octets(bare);
-    return octets ? isPrivateOrLoopbackIpv4(octets) : true;
-  }
-
-  if (ipVersion === 6) {
-    const groups = expandIpv6Groups(bare);
-    if (!groups) return true;
-
-    const allZero = groups.every((g) => g === 0);
-    if (allZero) return true; // ::
-
-    const isLoopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
-    if (isLoopback) return true; // ::1
-
-    const first = groups[0];
-    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-
-    // IPv4-mapped ::ffff:0:0/96
-    const isV4Mapped =
-      groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
-    if (isV4Mapped) {
-      const a = (groups[6] >> 8) & 0xff;
-      const b = groups[6] & 0xff;
-      const c = (groups[7] >> 8) & 0xff;
-      const d = groups[7] & 0xff;
-      return isPrivateOrLoopbackIpv4([a, b, c, d]);
-    }
-  }
-
-  return false;
-}
-
-export function validateTargetUrl(
-  rawUrl: string,
-  options?: ValidateUrlOptions,
-): URL {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    throw new UrlValidationError("Target URL is required.");
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new UrlValidationError("Invalid URL format. Include http:// or https://.");
-  }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new UrlValidationError("Only http:// and https:// URLs are supported.");
-  }
-
-  const allowLocalhost =
-    options?.allowLocalhost ?? process.env.ALLOW_LOCALHOST_TARGETS !== "false";
-
-  if (!allowLocalhost) {
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === "localhost" ||
-      host.endsWith(".localhost") ||
-      host.endsWith(".local") ||
-      host.endsWith(".internal") ||
-      isPrivateOrLoopbackIp(host)
-    ) {
-      throw new UrlValidationError(
-        `Blocked private or loopback host "${parsed.hostname}" (ALLOW_LOCALHOST_TARGETS is disabled).`,
-      );
-    }
-  }
-
-  return parsed;
-}
 
 export function computeAuditSummary(checks: AuditCheck[]): {
   score: number;
@@ -460,9 +324,10 @@ async function inspectViewportCtaAndPricing(
         ),
       ).slice(0, 6);
 
-      const expectedPriceFound = priceNeedle && priceNeedle.trim()
-        ? bodyText.toLowerCase().includes(priceNeedle.trim().toLowerCase())
-        : null;
+      const expectedPriceFound =
+        priceNeedle && priceNeedle.trim()
+          ? bodyText.toLowerCase().includes(priceNeedle.trim().toLowerCase())
+          : null;
 
       if (!matchedEl) {
         return {
@@ -494,7 +359,11 @@ async function inspectViewportCtaAndPricing(
         };
       }
 
-      matchedEl.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      matchedEl.scrollIntoView({
+        block: "center",
+        inline: "center",
+        behavior: "instant",
+      });
       const rect = matchedEl.getBoundingClientRect();
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
@@ -598,9 +467,12 @@ async function probeCheckoutClick(
 
     if (popupPage) {
       const opened: Page = popupPage;
-      await opened.waitForLoadState("domcontentloaded", { timeout: 4000 }).catch(() => {});
+      await opened
+        .waitForLoadState("domcontentloaded", { timeout: 4000 })
+        .catch(() => {});
       await opened.waitForTimeout(150);
       const destUrl = opened.url();
+      const safeDestUrl = redactSensitiveUrl(destUrl);
       const destStatus = popupStatus ?? 200;
 
       if (destStatus >= 400) {
@@ -609,7 +481,7 @@ async function probeCheckoutClick(
           "Checkout Handshake Probe",
           "fail",
           `Popup checkout returned HTTP ${destStatus}`,
-          destUrl,
+          safeDestUrl,
         );
       }
 
@@ -621,13 +493,16 @@ async function probeCheckoutClick(
         hostMatch.matched
           ? `Checkout popup opened (${destStatus})`
           : `Popup opened (${destStatus}) on unverified host`,
-        `${destUrl} — ${hostMatch.reason}`,
+        `${safeDestUrl} — ${hostMatch.reason}`,
       );
     }
 
     if (navResponse !== null || page.url() !== initialUrl) {
-      await page.waitForLoadState("domcontentloaded", { timeout: 3500 }).catch(() => {});
+      await page
+        .waitForLoadState("domcontentloaded", { timeout: 3500 })
+        .catch(() => {});
       const destUrl = page.url();
+      const safeDestUrl = redactSensitiveUrl(destUrl);
       const captured = navResponse as Response | null;
       const destStatus = captured ? captured.status() : 200;
 
@@ -637,7 +512,7 @@ async function probeCheckoutClick(
           "Checkout Handshake Probe",
           "fail",
           `Checkout destination returned HTTP ${destStatus}`,
-          destUrl,
+          safeDestUrl,
         );
       }
 
@@ -649,18 +524,17 @@ async function probeCheckoutClick(
         hostMatch.matched
           ? `Checkout handshake verified (HTTP ${destStatus})`
           : `Checkout loaded (HTTP ${destStatus}) on unverified destination`,
-        `${destUrl} — ${hostMatch.reason}`,
+        `${safeDestUrl} — ${hostMatch.reason}`,
       );
     }
 
-    // Check if an in-page checkout modal or SPA state opened without full navigation
     await page.waitForTimeout(250);
     return makeCheck(
       "checkout_handshake",
       "Checkout Handshake Probe",
       "warn",
       "CTA clicked without full navigation or popup",
-      `URL remained ${page.url()} (embedded modal or disabled handler)`,
+      `URL remained ${redactSensitiveUrl(page.url())} (embedded modal or disabled handler)`,
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -677,466 +551,712 @@ async function probeCheckoutClick(
   }
 }
 
+function getAbortError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) {
+    return reason;
+  }
+  return new Error(typeof reason === "string" ? reason : "Audit aborted");
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(getAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(getAbortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function runMoneyPathAudit(
   input: RunAuditInput,
   options: RunAuditOptions,
 ): Promise<AuditRun> {
-  const validatedUrl = validateTargetUrl(input.url, {
+  const validatedUrl = await resolveAndValidateUrl(input.url, {
     allowLocalhost: options.allowLocalhost,
+    dnsLookup: options.dnsLookup,
   });
   const targetUrl = validatedUrl.toString();
-  const timeoutMs = options.timeoutMs ?? 15000;
+  const storedTargetUrl = redactSensitiveUrl(targetUrl);
 
-  fs.mkdirSync(options.artifactsDir, { recursive: true });
+  const hardTimeoutMs = Math.max(1000, options.timeoutMs ?? 20_000);
+  const pageTimeoutMs = Math.min(hardTimeoutMs, 15_000);
 
-  const runId = crypto.randomUUID();
-  const shareSlug = generateShareSlug();
-  const desktopFilename = `desktop-${runId}.png`;
-  const mobileFilename = `mobile-${runId}.png`;
-  const startedAt = Date.now();
-
-  const consoleErrors: ConsoleErrorEntry[] = [];
-  const networkFailures: NetworkFailureEntry[] = [];
-  const seenConsole = new Set<string>();
-  const seenNetwork = new Set<string>();
-
-  const recordConsole = (entry: ConsoleErrorEntry) => {
-    const key = `${entry.viewport}|${entry.source}|${entry.message}`;
-    if (!seenConsole.has(key)) {
-      seenConsole.add(key);
-      consoleErrors.push(entry);
-    }
-  };
-
-  const recordNetwork = (entry: NetworkFailureEntry) => {
-    const key = `${entry.viewport}|${entry.method}|${entry.url}|${entry.status ?? "err"}`;
-    if (!seenNetwork.has(key)) {
-      seenNetwork.add(key);
-      networkFailures.push(entry);
-    }
-  };
-
-  const browser = await chromium.launch({ headless: true });
-
-  let desktopScreenshot: string | null = null;
-  let mobileScreenshot: string | null = null;
-  let availabilityCheck: AuditCheck;
-  let ctaDesktopCheck: AuditCheck;
-  let ctaMobileCheck: AuditCheck;
-  let pricingCheck: AuditCheck;
-  let handshakeCheck: AuditCheck;
-
-  try {
-    // 1. Desktop Audit (1280x800)
-    const desktopContext = await browser.newContext({
-      viewport: { width: 1280, height: 800 },
-    });
-    const desktopPage = await desktopContext.newPage();
-    let captureDesktopNetwork = true;
-
-    desktopPage.on("pageerror", (err) => {
-      if (!captureDesktopNetwork) return;
-      recordConsole({
-        viewport: "desktop",
-        source: "pageerror",
-        message: err.message,
-      });
-    });
-
-    desktopPage.on("console", (msg) => {
-      if (!captureDesktopNetwork) return;
-      if (msg.type() === "error") {
-        recordConsole({
-          viewport: "desktop",
-          source: "console.error",
-          message: msg.text(),
-        });
-      }
-    });
-
-    desktopPage.on("requestfailed", (req) => {
-      if (!captureDesktopNetwork) return;
-      if (isIgnoredFavicon(req.url(), null)) return;
-      recordNetwork({
-        viewport: "desktop",
-        url: req.url(),
-        method: req.method(),
-        resourceType: req.resourceType(),
-        status: null,
-        errorText: req.failure()?.errorText ?? "Request failed",
-      });
-    });
-
-    desktopPage.on("response", (res) => {
-      if (!captureDesktopNetwork) return;
-      if (res.status() < 400) return;
-      if (isIgnoredFavicon(res.url(), res.status())) return;
-      recordNetwork({
-        viewport: "desktop",
-        url: res.url(),
-        method: res.request().method(),
-        resourceType: res.request().resourceType(),
-        status: res.status(),
-        errorText: `HTTP ${res.status()}${res.statusText() ? ` ${res.statusText()}` : ""}`,
-      });
-    });
-
-    let desktopMainStatus: number | null = null;
-    let desktopReachable = false;
-    let desktopInspection: CtaInspectionResult | null = null;
-
-    try {
-      const mainRes = await desktopPage.goto(targetUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: timeoutMs,
-      });
-      await desktopPage.waitForLoadState("networkidle", { timeout: 2500 }).catch(() => {});
-      await desktopPage.waitForTimeout(350);
-
-      desktopMainStatus = mainRes?.status() ?? null;
-      desktopReachable = mainRes !== null && desktopMainStatus !== null && desktopMainStatus < 400;
-
-      await desktopPage.screenshot({
-        path: path.join(options.artifactsDir, desktopFilename),
-        fullPage: false,
-      });
-      desktopScreenshot = desktopFilename;
-
-      if (desktopReachable) {
-        desktopInspection = await inspectViewportCtaAndPricing(
-          desktopPage,
-          input.ctaText,
-          input.expectedPrice,
-        );
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      desktopReachable = false;
-      availabilityCheck = makeCheck(
-        "availability",
-        "Page Availability",
-        "fail",
-        "Failed to load target URL",
-        msg,
-      );
-    }
-
-    if (desktopReachable) {
-      availabilityCheck = makeCheck(
-        "availability",
-        "Page Availability",
-        "pass",
-        `Target responded with HTTP ${desktopMainStatus}`,
-        targetUrl,
-      );
-    } else if (!availabilityCheck!) {
-      availabilityCheck = makeCheck(
-        "availability",
-        "Page Availability",
-        "fail",
-        desktopMainStatus !== null
-          ? `Page returned HTTP ${desktopMainStatus}`
-          : "No HTTP response received",
-        targetUrl,
-      );
-    }
-
-    if (!desktopReachable || !desktopInspection) {
-      ctaDesktopCheck = makeCheck(
-        "cta_desktop",
-        "Desktop CTA Visibility",
-        "fail",
-        "Skipped because landing page was unavailable",
-      );
-      handshakeCheck = makeCheck(
-        "checkout_handshake",
-        "Checkout Handshake Probe",
-        "fail",
-        "Skipped because landing page was unavailable",
-      );
-    } else if (!desktopInspection.found) {
-      ctaDesktopCheck = makeCheck(
-        "cta_desktop",
-        "Desktop CTA Visibility",
-        "fail",
-        input.ctaText
-          ? `No CTA found matching "${input.ctaText}"`
-          : "No checkout or signup CTA button found",
-      );
-      handshakeCheck = makeCheck(
-        "checkout_handshake",
-        "Checkout Handshake Probe",
-        "fail",
-        "No desktop CTA available to probe",
-      );
-    } else if (!desktopInspection.visible) {
-      ctaDesktopCheck = makeCheck(
-        "cta_desktop",
-        "Desktop CTA Visibility",
-        "fail",
-        `CTA "${desktopInspection.ctaLabel}" is hidden on 1280x800 desktop`,
-      );
-      handshakeCheck = makeCheck(
-        "checkout_handshake",
-        "Checkout Handshake Probe",
-        "fail",
-        "Desktop CTA is hidden",
-      );
-    } else if (desktopInspection.occluded) {
-      ctaDesktopCheck = makeCheck(
-        "cta_desktop",
-        "Desktop CTA Visibility",
-        "fail",
-        `CTA "${desktopInspection.ctaLabel}" occluded on desktop by ${desktopInspection.occludedBy}`,
-      );
-      handshakeCheck = makeCheck(
-        "checkout_handshake",
-        "Checkout Handshake Probe",
-        "fail",
-        `Desktop CTA occluded by ${desktopInspection.occludedBy}`,
-      );
-    } else {
-      ctaDesktopCheck = makeCheck(
-        "cta_desktop",
-        "Desktop CTA Visibility",
-        "pass",
-        `CTA "${desktopInspection.ctaLabel}" is visible and clickable (1280x800)`,
-        desktopInspection.ctaHref ? `href=${desktopInspection.ctaHref}` : undefined,
-      );
-
-      captureDesktopNetwork = false;
-      handshakeCheck = await probeCheckoutClick(
-        desktopPage,
-        input.expectedCheckoutHost,
-      );
-    }
-
-    await desktopContext.close().catch(() => {});
-
-    // 2. Mobile Audit (390x844)
-    const mobileContext = await browser.newContext({
-      viewport: { width: 390, height: 844 },
-      hasTouch: true,
-    });
-    const mobilePage = await mobileContext.newPage();
-
-    mobilePage.on("pageerror", (err) => {
-      recordConsole({
-        viewport: "mobile",
-        source: "pageerror",
-        message: err.message,
-      });
-    });
-
-    mobilePage.on("console", (msg) => {
-      if (msg.type() === "error") {
-        recordConsole({
-          viewport: "mobile",
-          source: "console.error",
-          message: msg.text(),
-        });
-      }
-    });
-
-    mobilePage.on("requestfailed", (req) => {
-      if (isIgnoredFavicon(req.url(), null)) return;
-      recordNetwork({
-        viewport: "mobile",
-        url: req.url(),
-        method: req.method(),
-        resourceType: req.resourceType(),
-        status: null,
-        errorText: req.failure()?.errorText ?? "Request failed",
-      });
-    });
-
-    mobilePage.on("response", (res) => {
-      if (res.status() < 400) return;
-      if (isIgnoredFavicon(res.url(), res.status())) return;
-      recordNetwork({
-        viewport: "mobile",
-        url: res.url(),
-        method: res.request().method(),
-        resourceType: res.request().resourceType(),
-        status: res.status(),
-        errorText: `HTTP ${res.status()}${res.statusText() ? ` ${res.statusText()}` : ""}`,
-      });
-    });
-
-    let mobileInspection: CtaInspectionResult | null = null;
-    if (desktopReachable) {
-      try {
-        await mobilePage.goto(targetUrl, {
-          waitUntil: "domcontentloaded",
-          timeout: timeoutMs,
-        });
-        await mobilePage.waitForLoadState("networkidle", { timeout: 2500 }).catch(() => {});
-        await mobilePage.waitForTimeout(350);
-
-        await mobilePage.screenshot({
-          path: path.join(options.artifactsDir, mobileFilename),
-          fullPage: false,
-        });
-        mobileScreenshot = mobileFilename;
-
-        mobileInspection = await inspectViewportCtaAndPricing(
-          mobilePage,
-          input.ctaText,
-          input.expectedPrice,
-        );
-      } catch {
-        mobileInspection = null;
-      }
-    }
-
-    if (!desktopReachable || !mobileInspection) {
-      ctaMobileCheck = makeCheck(
-        "cta_mobile",
-        "Mobile CTA & Occlusion (390x844)",
-        "fail",
-        "Mobile viewport audit failed to complete",
-      );
-    } else if (!mobileInspection.found) {
-      ctaMobileCheck = makeCheck(
-        "cta_mobile",
-        "Mobile CTA & Occlusion (390x844)",
-        "fail",
-        "CTA missing on mobile viewport (390x844)",
-      );
-    } else if (!mobileInspection.visible) {
-      ctaMobileCheck = makeCheck(
-        "cta_mobile",
-        "Mobile CTA & Occlusion (390x844)",
-        "fail",
-        `CTA "${mobileInspection.ctaLabel}" hidden on 390x844 mobile`,
-      );
-    } else if (mobileInspection.occluded) {
-      ctaMobileCheck = makeCheck(
-        "cta_mobile",
-        "Mobile CTA & Occlusion (390x844)",
-        "fail",
-        `Blocked on 390x844 mobile by ${mobileInspection.occludedBy}`,
-        `elementFromPoint at CTA center hit ${mobileInspection.occludedBy} instead of "${mobileInspection.ctaLabel}"`,
-      );
-    } else {
-      ctaMobileCheck = makeCheck(
-        "cta_mobile",
-        "Mobile CTA & Occlusion (390x844)",
-        "pass",
-        `CTA "${mobileInspection.ctaLabel}" unobstructed on 390x844 mobile`,
-      );
-    }
-
-    await mobileContext.close().catch(() => {});
-
-    // 3. Pricing Check
-    if (!desktopReachable || !desktopInspection) {
-      pricingCheck = makeCheck(
-        "pricing",
-        "Pricing Visibility",
-        "fail",
-        "Pricing could not be checked because page failed to load",
-      );
-    } else if (input.expectedPrice && input.expectedPrice.trim()) {
-      const desktopFound = desktopInspection.expectedPriceFound === true;
-      const mobileFound = mobileInspection?.expectedPriceFound === true;
-      if (desktopFound && mobileFound) {
-        pricingCheck = makeCheck(
-          "pricing",
-          "Pricing Visibility",
-          "pass",
-          `Expected price "${input.expectedPrice.trim()}" visible on desktop & mobile`,
-        );
-      } else if (desktopFound || mobileFound) {
-        pricingCheck = makeCheck(
-          "pricing",
-          "Pricing Visibility",
-          "warn",
-          `Expected price "${input.expectedPrice.trim()}" visible on only one viewport`,
-        );
-      } else {
-        pricingCheck = makeCheck(
-          "pricing",
-          "Pricing Visibility",
-          "fail",
-          `Expected price "${input.expectedPrice.trim()}" not found in visible page text`,
-        );
-      }
-    } else {
-      const detected = desktopInspection.detectedPrices;
-      pricingCheck = makeCheck(
-        "pricing",
-        "Pricing Visibility",
-        "pass",
-        detected.length > 0
-          ? `Detected pricing text: ${detected.join(", ")}`
-          : "No expected price rule configured",
-      );
-    }
-  } finally {
-    await browser.close().catch(() => {});
+  if (!options.storage) {
+    fs.mkdirSync(options.artifactsDir, { recursive: true });
   }
 
-  // 4. Console & Network Health
-  const totalConsole = consoleErrors.length;
-  const totalNetwork = networkFailures.length;
-  const consoleNetworkCheck =
-    totalConsole === 0 && totalNetwork === 0
-      ? makeCheck(
-          "console_network",
-          "Console & Network Health",
-          "pass",
-          "0 console errors and 0 failed requests",
-        )
-      : makeCheck(
-          "console_network",
-          "Console & Network Health",
+  const runId = options.runId ?? crypto.randomUUID();
+  const shareSlug = options.shareSlug ?? generateShareSlug();
+  const desktopFilename = `desktop-${runId}.png`;
+  const mobileFilename = `mobile-${runId}.png`;
+  const traceFilename = `trace-${runId}.zip`;
+  const startedAtMs = Date.now();
+  const startedAtIso = new Date(startedAtMs).toISOString();
+
+  const abortController = new AbortController();
+  const hardTimer = setTimeout(() => {
+    abortController.abort(new Error(`Audit timed out after ${hardTimeoutMs}ms`));
+  }, hardTimeoutMs);
+  hardTimer.unref();
+
+  const onExternalAbort = () => {
+    abortController.abort(
+      options.signal?.reason ?? new Error("Audit aborted"),
+    );
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      onExternalAbort();
+    } else {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const saveArtifact = async (
+    filename: string,
+    bytes: Uint8Array | Buffer,
+  ): Promise<void> => {
+    if (options.storage) {
+      await options.storage.putArtifact(filename, bytes);
+    } else {
+      fs.mkdirSync(options.artifactsDir, { recursive: true });
+      await fs.promises.writeFile(path.join(options.artifactsDir, filename), bytes);
+    }
+  };
+
+  const executeWithBrowser = async (browser: Browser): Promise<AuditRun> => {
+    const consoleErrors: ConsoleErrorEntry[] = [];
+    const networkFailures: NetworkFailureEntry[] = [];
+    const seenConsole = new Set<string>();
+    const seenNetwork = new Set<string>();
+    const ssrfBlockedReasons: string[] = [];
+
+    const recordConsole = (entry: ConsoleErrorEntry) => {
+      const key = `${entry.viewport}|${entry.source}|${entry.message}`;
+      if (!seenConsole.has(key)) {
+        seenConsole.add(key);
+        consoleErrors.push(entry);
+      }
+    };
+
+    const recordNetwork = (entry: NetworkFailureEntry) => {
+      const safeEntry: NetworkFailureEntry = {
+        ...entry,
+        url: redactSensitiveUrl(entry.url),
+      };
+      const key = `${safeEntry.viewport}|${safeEntry.method}|${safeEntry.url}|${safeEntry.status ?? "err"}`;
+      if (!seenNetwork.has(key)) {
+        seenNetwork.add(key);
+        networkFailures.push(safeEntry);
+      }
+    };
+
+    const throwIfAborted = () => {
+      if (abortController.signal.aborted) {
+        throw getAbortError(abortController.signal);
+      }
+    };
+
+    let activeContext: BrowserContext | null = null;
+    const onRunAborted = () => {
+      if (activeContext) {
+        void activeContext.close().catch(() => {});
+      }
+    };
+    abortController.signal.addEventListener("abort", onRunAborted, { once: true });
+
+    let desktopScreenshot: string | null = null;
+    let mobileScreenshot: string | null = null;
+    let traceArtifact: string | null = null;
+    let availabilityCheck: AuditCheck;
+    let ctaDesktopCheck: AuditCheck;
+    let ctaMobileCheck: AuditCheck;
+    let pricingCheck: AuditCheck;
+    let handshakeCheck: AuditCheck;
+
+    const tempTracePath = path.join(
+      os.tmpdir(),
+      `cg-trace-${runId}-${crypto.randomBytes(4).toString("hex")}.zip`,
+    );
+    let capturedTempTrace = false;
+
+    try {
+      throwIfAborted();
+      options.onStep?.(
+        "desktop_started",
+        "Loading desktop viewport (1280x800)...",
+      );
+
+      // 1. Desktop Audit (1280x800)
+      const desktopContext = await browser.newContext({
+        viewport: { width: 1280, height: 800 },
+      });
+      activeContext = desktopContext;
+
+      await attachSsrfRouteInterceptor(desktopContext, {
+        allowLocalhost: options.allowLocalhost,
+        dnsLookup: options.dnsLookup,
+        onBlocked: (blockedUrl, reason) => {
+          const safeBlocked = redactSensitiveUrl(blockedUrl);
+          ssrfBlockedReasons.push(`${safeBlocked}: ${reason}`);
+          recordNetwork({
+            viewport: "desktop",
+            url: safeBlocked,
+            method: "BLOCKED",
+            resourceType: "ssrf",
+            status: null,
+            errorText: `SSRF blocked: ${reason}`,
+          });
+        },
+      });
+
+      let tracingStarted = false;
+      try {
+        await desktopContext.tracing.start({
+          screenshots: true,
+          snapshots: true,
+        });
+        tracingStarted = true;
+      } catch {
+        tracingStarted = false;
+      }
+
+      const desktopPage = await desktopContext.newPage();
+      let captureDesktopNetwork = true;
+
+      desktopPage.on("pageerror", (err) => {
+        if (!captureDesktopNetwork) return;
+        recordConsole({
+          viewport: "desktop",
+          source: "pageerror",
+          message: err.message,
+        });
+      });
+
+      desktopPage.on("console", (msg) => {
+        if (!captureDesktopNetwork) return;
+        if (msg.type() === "error") {
+          recordConsole({
+            viewport: "desktop",
+            source: "console.error",
+            message: msg.text(),
+          });
+        }
+      });
+
+      desktopPage.on("requestfailed", (req) => {
+        if (!captureDesktopNetwork) return;
+        if (isIgnoredFavicon(req.url(), null)) return;
+        recordNetwork({
+          viewport: "desktop",
+          url: req.url(),
+          method: req.method(),
+          resourceType: req.resourceType(),
+          status: null,
+          errorText: req.failure()?.errorText ?? "Request failed",
+        });
+      });
+
+      desktopPage.on("response", (res) => {
+        if (!captureDesktopNetwork) return;
+        if (res.status() < 400) return;
+        if (isIgnoredFavicon(res.url(), res.status())) return;
+        recordNetwork({
+          viewport: "desktop",
+          url: res.url(),
+          method: res.request().method(),
+          resourceType: res.request().resourceType(),
+          status: res.status(),
+          errorText: `HTTP ${res.status()}${res.statusText() ? ` ${res.statusText()}` : ""}`,
+        });
+      });
+
+      let desktopMainStatus: number | null = null;
+      let desktopReachable = false;
+      let desktopInspection: CtaInspectionResult | null = null;
+
+      try {
+        const mainRes = await desktopPage.goto(targetUrl, {
+          waitUntil: "domcontentloaded",
+          timeout: pageTimeoutMs,
+        });
+        throwIfAborted();
+        await desktopPage
+          .waitForLoadState("networkidle", { timeout: 2500 })
+          .catch(() => {});
+        await desktopPage.waitForTimeout(350);
+        throwIfAborted();
+
+        desktopMainStatus = mainRes?.status() ?? null;
+        desktopReachable =
+          mainRes !== null &&
+          desktopMainStatus !== null &&
+          desktopMainStatus < 400;
+
+        const desktopShotBytes = await desktopPage.screenshot({
+          fullPage: false,
+        });
+        await saveArtifact(desktopFilename, desktopShotBytes);
+        desktopScreenshot = desktopFilename;
+
+        if (desktopReachable) {
+          desktopInspection = await inspectViewportCtaAndPricing(
+            desktopPage,
+            input.ctaText,
+            input.expectedPrice,
+          );
+        }
+      } catch (err) {
+        throwIfAborted();
+        const msg = err instanceof Error ? err.message : String(err);
+        desktopReachable = false;
+        const ssrfNote =
+          ssrfBlockedReasons.length > 0
+            ? `${msg} (${ssrfBlockedReasons[0]})`
+            : msg;
+        availabilityCheck = makeCheck(
+          "availability",
+          "Page Availability",
           "fail",
-          `Captured ${totalConsole} console error(s) and ${totalNetwork} network failure(s)`,
-          [
-            ...consoleErrors.slice(0, 2).map((e) => `[${e.viewport}] ${e.message}`),
-            ...networkFailures
-              .slice(0, 2)
-              .map((n) => `[${n.viewport}] ${n.status ?? "ERR"} ${n.url}`),
-          ].join(" | "),
+          ssrfBlockedReasons.length > 0
+            ? "Blocked by SSRF network policy"
+            : "Failed to load target URL",
+          ssrfNote,
+        );
+      }
+
+      if (desktopReachable) {
+        availabilityCheck = makeCheck(
+          "availability",
+          "Page Availability",
+          "pass",
+          `Target responded with HTTP ${desktopMainStatus}`,
+          storedTargetUrl,
+        );
+      } else if (!availabilityCheck!) {
+        availabilityCheck = makeCheck(
+          "availability",
+          "Page Availability",
+          "fail",
+          desktopMainStatus !== null
+            ? `Page returned HTTP ${desktopMainStatus}`
+            : "No HTTP response received",
+          storedTargetUrl,
+        );
+      }
+
+      options.onStep?.(
+        "desktop_captured",
+        "Captured desktop screenshot and CTA inspection.",
+      );
+
+      if (!desktopReachable || !desktopInspection) {
+        ctaDesktopCheck = makeCheck(
+          "cta_desktop",
+          "Desktop CTA Visibility",
+          "fail",
+          "Skipped because landing page was unavailable",
+        );
+        handshakeCheck = makeCheck(
+          "checkout_handshake",
+          "Checkout Handshake Probe",
+          "fail",
+          "Skipped because landing page was unavailable",
+        );
+      } else if (!desktopInspection.found) {
+        ctaDesktopCheck = makeCheck(
+          "cta_desktop",
+          "Desktop CTA Visibility",
+          "fail",
+          input.ctaText
+            ? `No CTA found matching "${input.ctaText}"`
+            : "No checkout or signup CTA button found",
+        );
+        handshakeCheck = makeCheck(
+          "checkout_handshake",
+          "Checkout Handshake Probe",
+          "fail",
+          "No desktop CTA available to probe",
+        );
+      } else if (!desktopInspection.visible) {
+        ctaDesktopCheck = makeCheck(
+          "cta_desktop",
+          "Desktop CTA Visibility",
+          "fail",
+          `CTA "${desktopInspection.ctaLabel}" is hidden on 1280x800 desktop`,
+        );
+        handshakeCheck = makeCheck(
+          "checkout_handshake",
+          "Checkout Handshake Probe",
+          "fail",
+          "Desktop CTA is hidden",
+        );
+      } else if (desktopInspection.occluded) {
+        ctaDesktopCheck = makeCheck(
+          "cta_desktop",
+          "Desktop CTA Visibility",
+          "fail",
+          `CTA "${desktopInspection.ctaLabel}" occluded on desktop by ${desktopInspection.occludedBy}`,
+        );
+        handshakeCheck = makeCheck(
+          "checkout_handshake",
+          "Checkout Handshake Probe",
+          "fail",
+          `Desktop CTA occluded by ${desktopInspection.occludedBy}`,
+        );
+      } else {
+        ctaDesktopCheck = makeCheck(
+          "cta_desktop",
+          "Desktop CTA Visibility",
+          "pass",
+          `CTA "${desktopInspection.ctaLabel}" is visible and clickable (1280x800)`,
+          desktopInspection.ctaHref
+            ? `href=${redactSensitiveUrl(desktopInspection.ctaHref)}`
+            : undefined,
         );
 
-  const checks: AuditCheck[] = [
-    availabilityCheck!,
-    consoleNetworkCheck,
-    ctaDesktopCheck,
-    ctaMobileCheck,
-    pricingCheck,
-    handshakeCheck,
-  ];
+        captureDesktopNetwork = false;
+        handshakeCheck = await probeCheckoutClick(
+          desktopPage,
+          input.expectedCheckoutHost,
+        );
+      }
 
-  const { score, status } = computeAuditSummary(checks);
-  const durationMs = Math.max(1, Date.now() - startedAt);
-  const createdAt = new Date().toISOString();
+      if (tracingStarted) {
+        try {
+          await desktopContext.tracing.stop({ path: tempTracePath });
+          capturedTempTrace = fs.existsSync(tempTracePath);
+        } catch {
+          capturedTempTrace = false;
+        }
+      }
 
-  return {
-    id: runId,
-    monitorId: input.monitorId ?? null,
-    targetUrl,
-    triggerSource: input.triggerSource ?? "manual",
-    status,
-    score,
-    durationMs,
-    checks,
-    consoleErrors,
-    networkFailures,
-    desktopScreenshot,
-    mobileScreenshot,
-    shareSlug,
-    createdAt,
+      activeContext = null;
+      await desktopContext.close().catch(() => {});
+
+      throwIfAborted();
+      options.onStep?.(
+        "mobile_started",
+        "Loading mobile viewport (390x844)...",
+      );
+
+      // 2. Mobile Audit (390x844)
+      const mobileContext = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+      });
+      activeContext = mobileContext;
+
+      await attachSsrfRouteInterceptor(mobileContext, {
+        allowLocalhost: options.allowLocalhost,
+        dnsLookup: options.dnsLookup,
+        onBlocked: (blockedUrl, reason) => {
+          const safeBlocked = redactSensitiveUrl(blockedUrl);
+          ssrfBlockedReasons.push(`${safeBlocked}: ${reason}`);
+          recordNetwork({
+            viewport: "mobile",
+            url: safeBlocked,
+            method: "BLOCKED",
+            resourceType: "ssrf",
+            status: null,
+            errorText: `SSRF blocked: ${reason}`,
+          });
+        },
+      });
+
+      const mobilePage = await mobileContext.newPage();
+
+      mobilePage.on("pageerror", (err) => {
+        recordConsole({
+          viewport: "mobile",
+          source: "pageerror",
+          message: err.message,
+        });
+      });
+
+      mobilePage.on("console", (msg) => {
+        if (msg.type() === "error") {
+          recordConsole({
+            viewport: "mobile",
+            source: "console.error",
+            message: msg.text(),
+          });
+        }
+      });
+
+      mobilePage.on("requestfailed", (req) => {
+        if (isIgnoredFavicon(req.url(), null)) return;
+        recordNetwork({
+          viewport: "mobile",
+          url: req.url(),
+          method: req.method(),
+          resourceType: req.resourceType(),
+          status: null,
+          errorText: req.failure()?.errorText ?? "Request failed",
+        });
+      });
+
+      mobilePage.on("response", (res) => {
+        if (res.status() < 400) return;
+        if (isIgnoredFavicon(res.url(), res.status())) return;
+        recordNetwork({
+          viewport: "mobile",
+          url: res.url(),
+          method: res.request().method(),
+          resourceType: res.request().resourceType(),
+          status: res.status(),
+          errorText: `HTTP ${res.status()}${res.statusText() ? ` ${res.statusText()}` : ""}`,
+        });
+      });
+
+      let mobileInspection: CtaInspectionResult | null = null;
+      if (desktopReachable) {
+        try {
+          await mobilePage.goto(targetUrl, {
+            waitUntil: "domcontentloaded",
+            timeout: pageTimeoutMs,
+          });
+          throwIfAborted();
+          await mobilePage
+            .waitForLoadState("networkidle", { timeout: 2500 })
+            .catch(() => {});
+          await mobilePage.waitForTimeout(350);
+          throwIfAborted();
+
+          const mobileShotBytes = await mobilePage.screenshot({
+            fullPage: false,
+          });
+          await saveArtifact(mobileFilename, mobileShotBytes);
+          mobileScreenshot = mobileFilename;
+
+          mobileInspection = await inspectViewportCtaAndPricing(
+            mobilePage,
+            input.ctaText,
+            input.expectedPrice,
+          );
+        } catch (err) {
+          throwIfAborted();
+          mobileInspection = null;
+        }
+      }
+
+      if (!desktopReachable || !mobileInspection) {
+        ctaMobileCheck = makeCheck(
+          "cta_mobile",
+          "Mobile CTA & Occlusion (390x844)",
+          "fail",
+          "Mobile viewport audit failed to complete",
+        );
+      } else if (!mobileInspection.found) {
+        ctaMobileCheck = makeCheck(
+          "cta_mobile",
+          "Mobile CTA & Occlusion (390x844)",
+          "fail",
+          "CTA missing on mobile viewport (390x844)",
+        );
+      } else if (!mobileInspection.visible) {
+        ctaMobileCheck = makeCheck(
+          "cta_mobile",
+          "Mobile CTA & Occlusion (390x844)",
+          "fail",
+          `CTA "${mobileInspection.ctaLabel}" hidden on 390x844 mobile`,
+        );
+      } else if (mobileInspection.occluded) {
+        ctaMobileCheck = makeCheck(
+          "cta_mobile",
+          "Mobile CTA & Occlusion (390x844)",
+          "fail",
+          `Blocked on 390x844 mobile by ${mobileInspection.occludedBy}`,
+          `elementFromPoint at CTA center hit ${mobileInspection.occludedBy} instead of "${mobileInspection.ctaLabel}"`,
+        );
+      } else {
+        ctaMobileCheck = makeCheck(
+          "cta_mobile",
+          "Mobile CTA & Occlusion (390x844)",
+          "pass",
+          `CTA "${mobileInspection.ctaLabel}" unobstructed on 390x844 mobile`,
+        );
+      }
+
+      activeContext = null;
+      await mobileContext.close().catch(() => {});
+
+      options.onStep?.(
+        "mobile_captured",
+        "Captured mobile viewport and occlusion analysis.",
+      );
+      options.onStep?.("handshake_complete", handshakeCheck.summary);
+
+      // 3. Pricing Check
+      if (!desktopReachable || !desktopInspection) {
+        pricingCheck = makeCheck(
+          "pricing",
+          "Pricing Visibility",
+          "fail",
+          "Pricing could not be checked because page failed to load",
+        );
+      } else if (input.expectedPrice && input.expectedPrice.trim()) {
+        const desktopFound = desktopInspection.expectedPriceFound === true;
+        const mobileFound = mobileInspection?.expectedPriceFound === true;
+        if (desktopFound && mobileFound) {
+          pricingCheck = makeCheck(
+            "pricing",
+            "Pricing Visibility",
+            "pass",
+            `Expected price "${input.expectedPrice.trim()}" visible on desktop & mobile`,
+          );
+        } else if (desktopFound || mobileFound) {
+          pricingCheck = makeCheck(
+            "pricing",
+            "Pricing Visibility",
+            "warn",
+            `Expected price "${input.expectedPrice.trim()}" visible on only one viewport`,
+          );
+        } else {
+          pricingCheck = makeCheck(
+            "pricing",
+            "Pricing Visibility",
+            "fail",
+            `Expected price "${input.expectedPrice.trim()}" not found in visible page text`,
+          );
+        }
+      } else {
+        const detected = desktopInspection.detectedPrices;
+        pricingCheck = makeCheck(
+          "pricing",
+          "Pricing Visibility",
+          "pass",
+          detected.length > 0
+            ? `Detected pricing text: ${detected.join(", ")}`
+            : "No expected price rule configured",
+        );
+      }
+
+      // 4. Console & Network Health
+      const totalConsole = consoleErrors.length;
+      const totalNetwork = networkFailures.length;
+      const consoleNetworkCheck =
+        totalConsole === 0 && totalNetwork === 0
+          ? makeCheck(
+              "console_network",
+              "Console & Network Health",
+              "pass",
+              "0 console errors and 0 failed requests",
+            )
+          : makeCheck(
+              "console_network",
+              "Console & Network Health",
+              "fail",
+              `Captured ${totalConsole} console error(s) and ${totalNetwork} network failure(s)`,
+              [
+                ...consoleErrors
+                  .slice(0, 2)
+                  .map((e) => `[${e.viewport}] ${e.message}`),
+                ...networkFailures
+                  .slice(0, 2)
+                  .map((n) => `[${n.viewport}] ${n.status ?? "ERR"} ${n.url}`),
+              ].join(" | "),
+            );
+
+      const checks: AuditCheck[] = [
+        availabilityCheck!,
+        consoleNetworkCheck,
+        ctaDesktopCheck,
+        ctaMobileCheck,
+        pricingCheck,
+        handshakeCheck,
+      ];
+
+      const { score, status } = computeAuditSummary(checks);
+
+      if (capturedTempTrace && status === "fail") {
+        const traceBytes = await fs.promises.readFile(tempTracePath);
+        await saveArtifact(traceFilename, traceBytes);
+        traceArtifact = traceFilename;
+      }
+
+      const completedAtMs = Date.now();
+      const durationMs = Math.max(1, completedAtMs - startedAtMs);
+      const completedAtIso = new Date(completedAtMs).toISOString();
+
+      return {
+        id: runId,
+        monitorId: input.monitorId ?? null,
+        targetUrl: storedTargetUrl,
+        triggerSource: input.triggerSource ?? "manual",
+        jobStatus: "completed",
+        status,
+        score,
+        durationMs,
+        checks,
+        consoleErrors,
+        networkFailures,
+        desktopScreenshot,
+        mobileScreenshot,
+        traceArtifact,
+        errorMessage: null,
+        shareSlug,
+        startedAt: startedAtIso,
+        completedAt: completedAtIso,
+        createdAt: completedAtIso,
+      };
+    } finally {
+      abortController.signal.removeEventListener("abort", onRunAborted);
+      if (activeContext) {
+        await (activeContext as BrowserContext).close().catch(() => {});
+      }
+      await fs.promises.unlink(tempTracePath).catch(() => {});
+    }
   };
+
+  try {
+    if (options.browserPool) {
+      return await raceWithAbort(
+        options.browserPool.runWithBrowser(executeWithBrowser),
+        abortController.signal,
+      );
+    }
+
+    const browser = await raceWithAbort(
+      chromium.launch({ headless: true }),
+      abortController.signal,
+    );
+    try {
+      return await raceWithAbort(
+        executeWithBrowser(browser),
+        abortController.signal,
+      );
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  } finally {
+    clearTimeout(hardTimer);
+    if (options.signal) {
+      options.signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }
 
 export async function sendFailureAlert(
   webhookUrl: string,
   run: AuditRun,
-  fetcher?: FetchLike,
+  fetcherOrOptions?: FetchLike | SafeWebhookFetchOptions,
 ): Promise<AlertSendResult> {
+  const safeTargetUrl = redactSensitiveUrl(run.targetUrl);
   const failingChecks = run.checks
     .filter((c) => c.status === "fail")
     .map((c) => ({
@@ -1146,33 +1266,41 @@ export async function sendFailureAlert(
     }));
 
   const payload: Record<string, unknown> = {
-    text: `[CheckoutGuard] ${run.status.toUpperCase()} (${run.score}/100) — ${run.targetUrl}`,
+    text: `[CheckoutGuard] ${run.status.toUpperCase()} (${run.score}/100) — ${safeTargetUrl}`,
     event: "checkoutguard.audit.failed",
     monitorId: run.monitorId,
     runId: run.id,
     shareSlug: run.shareSlug,
-    targetUrl: run.targetUrl,
+    targetUrl: safeTargetUrl,
     status: run.status,
     score: run.score,
     durationMs: run.durationMs,
     failingChecks,
     consoleErrorCount: run.consoleErrors.length,
     networkFailureCount: run.networkFailures.length,
+    traceArtifact: run.traceArtifact,
     createdAt: run.createdAt,
   };
 
-  const activeFetch: FetchLike = fetcher ?? globalThis.fetch;
+  const safeOptions: SafeWebhookFetchOptions =
+    typeof fetcherOrOptions === "function"
+      ? { fetcher: fetcherOrOptions }
+      : (fetcherOrOptions ?? {});
 
   try {
-    const response = await activeFetch(webhookUrl, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "user-agent": "CheckoutGuard/0.1",
+    const response = await safeWebhookFetch(
+      webhookUrl,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "CheckoutGuard/0.2",
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
       },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(10000),
-    });
+      safeOptions,
+    );
 
     return {
       status: response.ok ? "sent" : "failed",

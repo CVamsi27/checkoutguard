@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type {
   AuditRun,
   AuditStatus,
+  AuditStreamEvent,
+  AuditStreamStep,
+  EnqueueAuditResponse,
   Monitor,
   MonitorRunsResponse,
   MonitorStatus,
@@ -109,6 +112,15 @@ function AuditReportView({
           <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
             <div className={`score-pill ${run.status}`}>{run.score}/100</div>
             <div className="report-actions">
+              {run.status === "fail" && run.traceArtifact ? (
+                <a
+                  href={`/api/artifacts/${encodeURIComponent(run.traceArtifact)}`}
+                  download={run.traceArtifact}
+                  className="btn btn-demo-fail btn-sm"
+                >
+                  Download Failure Trace (.zip)
+                </a>
+              ) : null}
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
@@ -131,6 +143,11 @@ function AuditReportView({
             </div>
           </div>
         </div>
+        {run.errorMessage ? (
+          <div className="alert-banner" style={{ marginTop: "12px" }}>
+            {run.errorMessage}
+          </div>
+        ) : null}
       </section>
 
       <section className="card">
@@ -255,6 +272,32 @@ function AuditReportView({
   );
 }
 
+const AUDIT_PROGRESS_STAGES = [
+  { key: "queued", label: "Queued" },
+  { key: "desktop", label: "Desktop Audit" },
+  { key: "mobile", label: "Mobile Audit" },
+  { key: "handshake", label: "Checkout Handshake" },
+  { key: "done", label: "Done" },
+] as const;
+
+function getProgressStageIndex(step: AuditStreamStep): number {
+  switch (step) {
+    case "queued":
+      return 0;
+    case "desktop_started":
+    case "desktop_captured":
+      return 1;
+    case "mobile_started":
+    case "mobile_captured":
+      return 2;
+    case "handshake_complete":
+      return 3;
+    case "completed":
+    case "failed":
+      return 4;
+  }
+}
+
 function InstantAuditPage({
   onOpenReport,
 }: {
@@ -265,8 +308,83 @@ function InstantAuditPage({
   const [expectedPrice, setExpectedPrice] = useState("");
   const [expectedCheckoutHost, setExpectedCheckoutHost] = useState("");
   const [isRunning, setIsRunning] = useState(false);
+  const [streamStep, setStreamStep] = useState<AuditStreamStep>("queued");
+  const [streamMessage, setStreamMessage] = useState<string>(
+    "Queued for Playwright worker...",
+  );
   const [error, setError] = useState<string | null>(null);
   const [auditRun, setAuditRun] = useState<AuditRun | null>(null);
+
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const cleanupStream = useCallback(() => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => cleanupStream, [cleanupStream]);
+
+  const fetchFinishedRun = useCallback(async (runId: string): Promise<AuditRun> => {
+    const res = await fetch(`/api/audits/${encodeURIComponent(runId)}`);
+    const data = (await res.json()) as AuditRun & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error ?? `Failed to load audit result (${res.status})`);
+    }
+    return data;
+  }, []);
+
+  const startPollingFallback = useCallback(
+    (runId: string) => {
+      cleanupStream();
+      const startedAt = Date.now();
+
+      const pollOnce = async () => {
+        try {
+          const run = await fetchFinishedRun(runId);
+          if (run.jobStatus === "running") {
+            setStreamStep((prev) =>
+              prev === "queued" ? "desktop_started" : prev,
+            );
+            setStreamMessage("Running Playwright Money-Path Audit...");
+          } else if (run.jobStatus === "completed") {
+            cleanupStream();
+            setStreamStep("completed");
+            setStreamMessage("Audit complete.");
+            setAuditRun(run);
+            setIsRunning(false);
+          } else if (run.jobStatus === "failed") {
+            cleanupStream();
+            setStreamStep("failed");
+            setError(run.errorMessage ?? "Audit job failed");
+            setIsRunning(false);
+          } else if (Date.now() - startedAt > 60_000) {
+            cleanupStream();
+            setError("Timed out waiting for audit job completion");
+            setIsRunning(false);
+          }
+        } catch (err) {
+          cleanupStream();
+          setError(
+            err instanceof Error ? err.message : "Failed to poll audit status",
+          );
+          setIsRunning(false);
+        }
+      };
+
+      void pollOnce();
+      pollTimerRef.current = window.setInterval(() => {
+        void pollOnce();
+      }, 350);
+    },
+    [cleanupStream, fetchFinishedRun],
+  );
 
   const executeAudit = useCallback(
     async (payload: {
@@ -275,26 +393,85 @@ function InstantAuditPage({
       expectedPrice?: string;
       expectedCheckoutHost?: string;
     }) => {
+      cleanupStream();
       setError(null);
+      setAuditRun(null);
       setIsRunning(true);
+      setStreamStep("queued");
+      setStreamMessage("Submitting audit to Playwright queue...");
+
       try {
         const res = await fetch("/api/audits", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload),
         });
-        const data = (await res.json()) as AuditRun & { error?: string };
+        const data = (await res.json()) as EnqueueAuditResponse & {
+          error?: string;
+        };
         if (!res.ok) {
           throw new Error(data.error ?? `Audit request failed (${res.status})`);
         }
-        setAuditRun(data);
+
+        const runId = data.id;
+        setStreamStep("queued");
+        setStreamMessage("Audit queued. Connecting to live stream...");
+
+        if (typeof EventSource === "undefined") {
+          startPollingFallback(runId);
+          return;
+        }
+
+        const es = new EventSource(data.streamUrl);
+        eventSourceRef.current = es;
+        let finished = false;
+
+        es.onmessage = (msg) => {
+          let ev: AuditStreamEvent;
+          try {
+            ev = JSON.parse(msg.data) as AuditStreamEvent;
+          } catch {
+            return;
+          }
+
+          setStreamStep(ev.step);
+          setStreamMessage(ev.message);
+
+          if (ev.step === "completed" || ev.step === "failed") {
+            finished = true;
+            cleanupStream();
+            void (async () => {
+              try {
+                const finalRun = await fetchFinishedRun(runId);
+                if (ev.step === "failed" || finalRun.jobStatus === "failed") {
+                  setError(finalRun.errorMessage ?? ev.message ?? "Audit failed");
+                } else {
+                  setAuditRun(finalRun);
+                }
+              } catch (err) {
+                setError(
+                  err instanceof Error
+                    ? err.message
+                    : "Failed to load completed audit",
+                );
+              } finally {
+                setIsRunning(false);
+              }
+            })();
+          }
+        };
+
+        es.onerror = () => {
+          if (finished) return;
+          startPollingFallback(runId);
+        };
       } catch (err) {
+        cleanupStream();
         setError(err instanceof Error ? err.message : "Failed to run audit");
-      } finally {
         setIsRunning(false);
       }
     },
-    [],
+    [cleanupStream, fetchFinishedRun, startPollingFallback],
   );
 
   const handleSubmit = (e: FormEvent) => {
@@ -419,14 +596,40 @@ function InstantAuditPage({
       {error ? <div className="alert-banner">{error}</div> : null}
 
       {isRunning ? (
-        <div className="card loading-card" role="status" aria-live="polite">
-          <div className="spinner" />
-          <div>
-            <strong>Running Playwright Money-Path Audit...</strong>
-            <div style={{ fontSize: "13px", color: "var(--ink-secondary)" }}>
-              Probing desktop (1280&times;800) &amp; mobile (390&times;844), inspecting CTA occlusion, capturing console/network logs, and verifying checkout handshake.
+        <div className="card loading-card progress-card" role="status" aria-live="polite">
+          <div className="progress-head">
+            <div className="spinner" />
+            <div>
+              <strong>Running Playwright Money-Path Audit...</strong>
+              <div style={{ fontSize: "13px", color: "var(--ink-secondary)" }}>
+                {streamMessage}
+              </div>
             </div>
           </div>
+
+          <ol className="step-progress" aria-label="Audit progress">
+            {AUDIT_PROGRESS_STAGES.map((stage, idx) => {
+              const activeIdx = getProgressStageIndex(streamStep);
+              const isCompleted = idx < activeIdx || streamStep === "completed";
+              const isActive = idx === activeIdx && streamStep !== "completed";
+              const isFailed = streamStep === "failed" && idx === activeIdx;
+              const stateClass = isFailed
+                ? "failed"
+                : isCompleted
+                  ? "done"
+                  : isActive
+                    ? "active"
+                    : "upcoming";
+              return (
+                <li key={stage.key} className={`step-node ${stateClass}`}>
+                  <span className="step-dot" aria-hidden="true">
+                    {isCompleted ? "✓" : idx + 1}
+                  </span>
+                  <span className="step-label">{stage.label}</span>
+                </li>
+              );
+            })}
+          </ol>
         </div>
       ) : null}
 
