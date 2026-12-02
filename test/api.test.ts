@@ -16,13 +16,41 @@ import type {
 import { createApp } from "../src/server/app.ts";
 import type { FetchLike } from "../src/server/auditor.ts";
 import { createBrowserPool, type BrowserPool } from "../src/server/browser-pool.ts";
+import { verifyAlertWebhookSignature } from "../src/server/crypto.ts";
 import { createDatabase } from "../src/server/db.ts";
 import { createAuditQueue, type AuditQueue } from "../src/server/queue.ts";
 import { createLocalArtifactStorage } from "../src/server/storage.ts";
 
 interface CapturedWebhookCall {
   url: string;
+  headers: Headers;
+  rawBody: string;
   body: Record<string, unknown>;
+}
+
+async function signInTestWorkspace(
+  baseUrl: string,
+  email: string,
+  name: string,
+): Promise<string> {
+  const linkRes = await fetch(`${baseUrl}/api/auth/request-link`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, name }),
+  });
+  assert.equal(linkRes.status, 200);
+  const linkData = (await linkRes.json()) as { devToken?: string };
+  assert.ok(linkData.devToken, "Expected devToken in local/test mode");
+
+  const verifyRes = await fetch(`${baseUrl}/api/auth/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: linkData.devToken }),
+  });
+  assert.equal(verifyRes.status, 200);
+  const setCookie = verifyRes.headers.get("set-cookie");
+  assert.ok(setCookie, "Expected Set-Cookie header on auth verify");
+  return setCookie.split(";")[0];
 }
 
 async function collectSseEvents(streamUrl: string): Promise<AuditStreamEvent[]> {
@@ -77,6 +105,8 @@ describe("CheckoutGuard API & Playwright E2E (Phase 1)", () => {
     const bodyText = typeof init?.body === "string" ? init.body : "{}";
     webhookCalls.push({
       url: String(input),
+      headers: new Headers(init?.headers),
+      rawBody: bodyText,
       body: JSON.parse(bodyText) as Record<string, unknown>,
     });
     return new Response(JSON.stringify({ ok: true }), {
@@ -101,6 +131,7 @@ describe("CheckoutGuard API & Playwright E2E (Phase 1)", () => {
       browserPool,
       allowLocalhost: true,
       fetcher: mockedFetcher,
+      retryDelaysMs: [5, 10],
     });
     queue.start();
 
@@ -112,6 +143,7 @@ describe("CheckoutGuard API & Playwright E2E (Phase 1)", () => {
       queue,
       storage,
       browserPool,
+      retryDelaysMs: [5, 10],
     });
 
     await new Promise<void>((resolve) => {
@@ -366,17 +398,57 @@ describe("CheckoutGuard API & Playwright E2E (Phase 1)", () => {
     assert.ok(res3.headers.get("retry-after"));
   });
 
-  it("supports monitor CRUD, manual run with webhook alert delivery, SVG badge, and cascade delete", async () => {
+  it("requires workspace auth for monitors/channels, supports PATCH + 2-strike alerts, keeps reports/badges public, and cascades delete", async () => {
+    const unauthList = await fetch(`${baseUrl}/api/monitors`);
+    assert.equal(unauthList.status, 401);
+
+    const cookie = await signInTestWorkspace(
+      baseUrl,
+      "founder@checkoutguard.test",
+      "Test Founder",
+    );
+
+    const channelSecret = "whsec_api_test_secret";
+    const chUrl = "https://hooks.example.test/workspace-channel";
+    const createChRes = await fetch(`${baseUrl}/api/alert-channels`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie,
+      },
+      body: JSON.stringify({
+        kind: "webhook",
+        name: "Primary Webhook",
+        config: { url: chUrl, secret: channelSecret },
+      }),
+    });
+    assert.equal(createChRes.status, 201);
+    const createdChannel = (await createChRes.json()) as { id: string; configMasked: string };
+    assert.ok(createdChannel.configMasked.includes("••••"));
+
+    const testChRes = await fetch(
+      `${baseUrl}/api/alert-channels/${createdChannel.id}/test`,
+      {
+        method: "POST",
+        headers: { cookie },
+      },
+    );
+    assert.equal(testChRes.status, 200);
+    const testChBody = (await testChRes.json()) as { ok: boolean };
+    assert.equal(testChBody.ok, true);
+
     const webhookUrl = "https://hooks.example.test/checkoutguard-alerts";
     const createRes = await fetch(`${baseUrl}/api/monitors`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", cookie },
       body: JSON.stringify({
         name: "Broken Demo <Monitor>",
         url: `${baseUrl}/demo/broken-saas`,
         ctaText: "Start Pro Checkout",
         expectedPrice: "$19/mo",
         intervalMinutes: 10,
+        flapThreshold: 2,
+        cooldownMinutes: 30,
         webhookUrl,
       }),
     });
@@ -384,12 +456,33 @@ describe("CheckoutGuard API & Playwright E2E (Phase 1)", () => {
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as Monitor;
     assert.equal(created.status, "pending");
+    assert.equal(created.flapThreshold, 2);
+    assert.equal(created.paused, false);
 
-    const listRes = await fetch(`${baseUrl}/api/monitors`);
+    const patchRes = await fetch(`${baseUrl}/api/monitors/${created.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ paused: true }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()) as Monitor;
+    assert.equal(patched.paused, true);
+
+    const resumeRes = await fetch(`${baseUrl}/api/monitors/${created.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ paused: false }),
+    });
+    assert.equal(resumeRes.status, 200);
+
+    const listRes = await fetch(`${baseUrl}/api/monitors`, {
+      headers: { cookie },
+    });
     assert.equal(listRes.status, 200);
     const listData = (await listRes.json()) as { monitors: Monitor[] };
     assert.ok(listData.monitors.some((m) => m.id === created.id));
 
+    // SVG badges remain public without session cookie
     const pendingBadgeRes = await fetch(`${baseUrl}/api/badge/${created.id}.svg`);
     assert.equal(pendingBadgeRes.status, 200);
     assert.equal(
@@ -404,33 +497,68 @@ describe("CheckoutGuard API & Playwright E2E (Phase 1)", () => {
     assert.ok(pendingSvg.includes("Broken Demo &lt;Monitor&gt;"));
     assert.ok(pendingSvg.includes(">pending<"));
 
-    const callsBefore = webhookCalls.length;
+    // Strike 1: fails, updates status, suppresses alert (2-strike flap protection)
+    const callsBeforeStrike1 = webhookCalls.length;
+    const strike1Res = await fetch(`${baseUrl}/api/monitors/${created.id}/run`, {
+      method: "POST",
+      headers: { cookie },
+    });
+    assert.equal(strike1Res.status, 200);
+    const strike1Payload = (await strike1Res.json()) as RunMonitorResponse;
+    assert.equal(strike1Payload.monitor.status, "fail");
+    assert.equal(strike1Payload.monitor.consecutiveFailures, 1);
+    assert.equal(strike1Payload.monitor.incidentOpen, false);
+    assert.equal(strike1Payload.alertDelivery, null);
+    assert.equal(webhookCalls.length, callsBeforeStrike1);
+
+    // Strike 2: confirms incident and dispatches signed workspace channel + legacy webhook
+    const callsBeforeStrike2 = webhookCalls.length;
     const runRes = await fetch(`${baseUrl}/api/monitors/${created.id}/run`, {
       method: "POST",
+      headers: { cookie },
     });
     assert.equal(runRes.status, 200);
     const runPayload = (await runRes.json()) as RunMonitorResponse;
 
     assert.equal(runPayload.monitor.status, "fail");
+    assert.equal(runPayload.monitor.consecutiveFailures, 2);
+    assert.equal(runPayload.monitor.incidentOpen, true);
     assert.equal(runPayload.run.status, "fail");
     assert.equal(runPayload.run.jobStatus, "completed");
     assert.ok(runPayload.run.traceArtifact?.endsWith(".zip"));
     assert.ok(runPayload.alertDelivery);
     assert.equal(runPayload.alertDelivery.status, "sent");
     assert.equal(runPayload.alertDelivery.httpStatus, 200);
+    assert.equal(runPayload.alertDelivery.eventType, "monitor.failed");
 
-    assert.equal(webhookCalls.length, callsBefore + 1);
-    assert.equal(webhookCalls[callsBefore].url, webhookUrl);
-    assert.equal(
-      webhookCalls[callsBefore].body.event,
-      "checkoutguard.audit.failed",
+    assert.equal(webhookCalls.length, callsBeforeStrike2 + 2);
+    const channelCall = webhookCalls[callsBeforeStrike2];
+    const legacyCall = webhookCalls[callsBeforeStrike2 + 1];
+    assert.equal(channelCall.url, chUrl);
+    assert.equal(channelCall.body.event, "monitor.failed");
+    const sigCheck = verifyAlertWebhookSignature(
+      channelCall.rawBody,
+      channelCall.headers.get("x-checkoutguard-timestamp"),
+      channelCall.headers.get("x-checkoutguard-signature"),
+      channelSecret,
     );
+    assert.equal(sigCheck.valid, true);
+    assert.equal(legacyCall.url, webhookUrl);
+    assert.equal(legacyCall.body.event, "monitor.failed");
 
-    const historyRes = await fetch(`${baseUrl}/api/monitors/${created.id}/runs`);
+    // Shareable report remains public without cookie
+    const publicReportRes = await fetch(
+      `${baseUrl}/api/reports/${runPayload.run.shareSlug}`,
+    );
+    assert.equal(publicReportRes.status, 200);
+
+    const historyRes = await fetch(`${baseUrl}/api/monitors/${created.id}/runs`, {
+      headers: { cookie },
+    });
     assert.equal(historyRes.status, 200);
     const history = (await historyRes.json()) as MonitorRunsResponse;
-    assert.equal(history.runs.length, 1);
-    assert.equal(history.alertDeliveries.length, 1);
+    assert.equal(history.runs.length, 2);
+    assert.equal(history.alertDeliveries.length, 2);
 
     const failedBadgeRes = await fetch(`${baseUrl}/api/badge/${created.id}.svg`);
     assert.equal(failedBadgeRes.status, 200);
@@ -440,10 +568,13 @@ describe("CheckoutGuard API & Playwright E2E (Phase 1)", () => {
 
     const delRes = await fetch(`${baseUrl}/api/monitors/${created.id}`, {
       method: "DELETE",
+      headers: { cookie },
     });
     assert.equal(delRes.status, 200);
 
-    const afterDeleteRes = await fetch(`${baseUrl}/api/monitors/${created.id}/runs`);
+    const afterDeleteRes = await fetch(`${baseUrl}/api/monitors/${created.id}/runs`, {
+      headers: { cookie },
+    });
     assert.equal(afterDeleteRes.status, 404);
   });
 });

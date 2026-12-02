@@ -28,6 +28,24 @@ export type TriggerSource = "manual" | "monitor" | "scheduled";
 
 export type AlertStatus = "sent" | "failed";
 
+export type AlertChannelKind =
+  | "slack"
+  | "discord"
+  | "telegram"
+  | "email"
+  | "webhook";
+
+export type AlertEventType =
+  | "monitor.failed"
+  | "monitor.recovered"
+  | "channel.test";
+
+export type PlanTier = "free" | "indie" | "team";
+
+export type WorkspaceRole = "owner" | "admin" | "member";
+
+export type AuthMode = "required" | "none";
+
 export type CheckId =
   | "availability"
   | "console_network"
@@ -93,6 +111,7 @@ export interface NetworkFailureEntry {
 
 export interface AuditRun {
   id: string;
+  workspaceId: string | null;
   monitorId: string | null;
   targetUrl: string;
   triggerSource: TriggerSource;
@@ -108,6 +127,7 @@ export interface AuditRun {
   traceArtifact: string | null;
   errorMessage: string | null;
   shareSlug: string;
+  isPublic: boolean;
   startedAt: string | null;
   completedAt: string | null;
   createdAt: string;
@@ -115,6 +135,7 @@ export interface AuditRun {
 
 export interface Monitor {
   id: string;
+  workspaceId: string | null;
   name: string;
   url: string;
   ctaText: string | null;
@@ -125,17 +146,72 @@ export interface Monitor {
   status: MonitorStatus;
   lastScore: number | null;
   lastRunAt: string | null;
+  consecutiveFailures: number;
+  flapThreshold: number;
+  cooldownMinutes: number;
+  lastAlertedAt: string | null;
+  incidentOpen: boolean;
+  paused: boolean;
+  createdAt: string;
+}
+
+export interface UpdateMonitorInput {
+  name?: string;
+  url?: string;
+  ctaText?: string | null;
+  expectedPrice?: string | null;
+  expectedCheckoutHost?: string | null;
+  intervalMinutes?: number;
+  flapThreshold?: number;
+  cooldownMinutes?: number;
+  paused?: boolean;
+  webhookUrl?: string | null;
+}
+
+export interface AlertChannelPublicView {
+  id: string;
+  workspaceId: string;
+  kind: AlertChannelKind;
+  name: string;
+  configMasked: string;
+  enabled: boolean;
   createdAt: string;
 }
 
 export interface AlertDelivery {
   id: string;
   runId: string;
+  channelId: string | null;
+  eventType: AlertEventType;
   webhookUrl: string;
   status: AlertStatus;
   httpStatus: number | null;
+  attemptCount: number;
   payload: Record<string, unknown>;
   createdAt: string;
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string | null;
+  createdAt: string;
+}
+
+export interface AuthWorkspace {
+  id: string;
+  name: string;
+  slug: string;
+  planTier: PlanTier;
+  ownerUserId: string;
+  createdAt: string;
+}
+
+export interface AuthMeResponse {
+  user: AuthUser;
+  workspace: AuthWorkspace;
+  role: WorkspaceRole;
+  authMode: AuthMode;
 }
 
 export interface MonitorRunsResponse {
@@ -148,4 +224,5 @@ export interface RunMonitorResponse {
   monitor: Monitor;
   run: AuditRun;
   alertDelivery: AlertDelivery | null;
+  alertDeliveries?: AlertDelivery[];
 }

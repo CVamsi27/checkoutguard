@@ -78,6 +78,7 @@ if (schedulerEnabled) {
 
     const now = Date.now();
     for (const monitor of monitors) {
+      if (monitor.paused) continue;
       if (inFlightMonitors.has(monitor.id)) continue;
       const lastTimestamp = monitor.lastRunAt ?? monitor.createdAt;
       const elapsedMs = now - Date.parse(lastTimestamp);

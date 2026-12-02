@@ -115,6 +115,110 @@ const SHARED_STYLES = `
   }
 `;
 
+function renderEmbeddedDemoHtml(opts: {
+  title: string;
+  providerName: string;
+  overlayId?: string;
+  overlayClass?: string;
+  dataAttr: string;
+  iframeTitle: string;
+}): string {
+  const idAttr = opts.overlayId ? `overlay.id = ${JSON.stringify(opts.overlayId)};` : "";
+  const clsAttr = opts.overlayClass
+    ? `overlay.className = "embedded-overlay " + ${JSON.stringify(opts.overlayClass)};`
+    : `overlay.className = "embedded-overlay";`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${opts.title}</title>
+  <link rel="icon" href="data:," />
+  <style>
+    ${SHARED_STYLES}
+    .cta-button { border: 0; cursor: pointer; }
+    .embedded-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.72);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 9999;
+    }
+    .embedded-modal {
+      width: 100%;
+      max-width: 440px;
+      background: #ffffff;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid #cbd5e1;
+      box-shadow: 0 24px 48px rgba(15, 23, 42, 0.28);
+    }
+    .embedded-modal iframe {
+      display: block;
+      width: 100%;
+      height: 280px;
+      border: 0;
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">PulseMetrics Cloud</div>
+      <span class="pill">${opts.providerName}</span>
+    </header>
+    <section class="hero">
+      <h1>Simple pricing that scales with your team</h1>
+      <p>Embedded checkout modal demo (${opts.providerName}) — mounts locally on CTA click with zero external network dependencies.</p>
+    </section>
+    <section class="card" aria-label="Pro Plan">
+      <div class="plan-name">Pro Plan</div>
+      <div class="price-row">
+        <span class="price">$19/mo</span>
+        <span>billed monthly</span>
+      </div>
+      <ul class="features">
+        <li>100,000 tracked events / month</li>
+        <li>Unlimited team seats &amp; dashboards</li>
+        <li>${opts.providerName} checkout flow</li>
+      </ul>
+      <button type="button" class="cta-button" id="embedded-cta-btn">Start Pro Checkout</button>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      var btn = document.getElementById("embedded-cta-btn");
+      btn.addEventListener("click", function () {
+        if (document.querySelector('[${opts.dataAttr}]')) return;
+        var overlay = document.createElement("div");
+        ${idAttr}
+        ${clsAttr}
+        overlay.setAttribute(${JSON.stringify(opts.dataAttr)}, "true");
+        overlay.setAttribute("role", "dialog");
+        overlay.setAttribute("aria-label", ${JSON.stringify(opts.providerName)});
+
+        var modal = document.createElement("div");
+        modal.className = "embedded-modal";
+
+        var frame = document.createElement("iframe");
+        frame.title = ${JSON.stringify(opts.iframeTitle)};
+        frame.srcdoc = "<!doctype html><html><body style='font-family:sans-serif;padding:24px;margin:0;'><h3>" + ${JSON.stringify(opts.providerName)} + "</h3><p>Pro Plan — $19/mo ready for payment confirmation.</p></body></html>";
+
+        modal.appendChild(frame);
+        overlay.appendChild(modal);
+        document.body.appendChild(overlay);
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
 export function createDemoRoutes(): Hono {
   const demo = new Hono();
 
@@ -329,6 +433,94 @@ export function createDemoRoutes(): Hono {
 </body>
 </html>`;
     return c.html(html, 500);
+  });
+
+  demo.get("/embedded-stripe", (c) => {
+    return c.html(
+      renderEmbeddedDemoHtml({
+        title: "PulseMetrics Cloud — Stripe Embedded Checkout Demo",
+        providerName: "Stripe Embedded Checkout",
+        overlayId: "stripe-embedded-checkout",
+        dataAttr: "data-stripe-embedded",
+        iframeTitle: "Stripe Embedded Checkout",
+      }),
+      200,
+    );
+  });
+
+  demo.get("/embedded-lemonsqueezy", (c) => {
+    return c.html(
+      renderEmbeddedDemoHtml({
+        title: "PulseMetrics Cloud — LemonSqueezy Overlay Demo",
+        providerName: "LemonSqueezy Overlay",
+        overlayClass: "lemonsqueezy-overlay",
+        dataAttr: "data-lemonsqueezy-overlay",
+        iframeTitle: "LemonSqueezy Overlay Checkout",
+      }),
+      200,
+    );
+  });
+
+  demo.get("/embedded-razorpay", (c) => {
+    return c.html(
+      renderEmbeddedDemoHtml({
+        title: "PulseMetrics Cloud — Razorpay Modal Demo",
+        providerName: "Razorpay Checkout Modal",
+        overlayClass: "razorpay-container",
+        dataAttr: "data-razorpay-modal",
+        iframeTitle: "Razorpay Checkout Modal",
+      }),
+      200,
+    );
+  });
+
+  demo.get("/antibot-saas", (c) => {
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Security Verification — Cloudflare Turnstile Demo</title>
+  <link rel="icon" href="data:," />
+  <style>
+    ${SHARED_STYLES}
+    .cf-turnstile {
+      margin-top: 16px;
+      padding: 16px;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      background: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 65px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #0f172a;
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">PulseMetrics Cloud</div>
+      <span class="pill" style="background: #fef3c7; color: #92400e;">Anti-Bot Gate</span>
+    </header>
+    <section class="card" aria-label="Security Challenge">
+      <div class="plan-name" style="color: #d97706;">Security Verification</div>
+      <h1 style="font-size: 22px; margin: 10px 0;">Checking your browser before continuing</h1>
+      <p style="color: var(--muted); font-size: 14px;">
+        Please complete the verification challenge to view pricing and checkout.
+      </p>
+      <div class="cf-turnstile" data-sitekey="demo-turnstile-sitekey" role="region" aria-label="Cloudflare Turnstile Challenge">
+        <span>Verify you are human</span>
+        <span style="font-size: 11px; color: #64748b;">Turnstile</span>
+      </div>
+    </section>
+  </main>
+</body>
+</html>`;
+    return c.html(html, 200);
   });
 
   return demo;

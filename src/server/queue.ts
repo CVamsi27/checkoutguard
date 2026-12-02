@@ -1,32 +1,36 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
   AlertDelivery,
+  AlertEventType,
   AuditRun,
   AuditStreamEvent,
   EnqueueAuditResponse,
   Monitor,
   TriggerSource,
 } from "../shared/types.ts";
+import { dispatchChannelAlert } from "./alerts/dispatcher.ts";
 import {
   runMoneyPathAudit,
-  sendFailureAlert,
   type DnsLookupFn,
   type FetchLike,
 } from "./auditor.ts";
 import type { BrowserPool } from "./browser-pool.ts";
+import { decryptChannelConfig } from "./crypto.ts";
 import {
   claimNextQueuedAuditRun,
   completeAuditRun,
   createAlertDelivery,
   createQueuedAuditRun,
   failAuditRun,
-  getAlertDeliveryByRunId,
   getAuditRunById,
   getMonitorById,
+  listAlertDeliveriesByRunId,
+  listEnabledAlertChannelsForWorkspace,
   reapStaleAuditRuns,
-  updateMonitorOutcome,
+  updateMonitorFlapState,
   type ClaimedAuditJob,
 } from "./db.ts";
+import { redactSensitiveUrl } from "./ssrf.ts";
 import type { ArtifactStorage } from "./storage.ts";
 
 export interface RateLimitResult {
@@ -89,6 +93,7 @@ export interface WaitForRunResult {
   monitor: Monitor | null;
   run: AuditRun;
   alertDelivery: AlertDelivery | null;
+  alertDeliveries: AlertDelivery[];
 }
 
 export type AuditStreamListener = (event: AuditStreamEvent) => void;
@@ -101,6 +106,9 @@ export interface AuditQueueOptions {
   allowLocalhost?: boolean;
   fetcher?: FetchLike;
   dnsLookup?: DnsLookupFn;
+  masterKey?: string | Buffer;
+  retryDelaysMs?: number[];
+  resendApiKey?: string;
   pollIntervalMs?: number;
   maxJobTimeoutMs?: number;
   staleAfterMs?: number;
@@ -125,6 +133,178 @@ export interface AuditQueue {
 interface RunWaiter {
   resolve: (value: WaitForRunResult) => void;
   reject: (err: Error) => void;
+}
+
+export interface EvaluateMonitorOptions {
+  db: DatabaseSync;
+  monitor: Monitor;
+  run: AuditRun;
+  fetcher?: FetchLike;
+  allowLocalhost?: boolean;
+  dnsLookup?: DnsLookupFn;
+  masterKey?: string | Buffer;
+  retryDelaysMs?: number[];
+  resendApiKey?: string;
+  nowMs?: number;
+}
+
+export async function evaluateMonitorRunOutcome(
+  options: EvaluateMonitorOptions,
+): Promise<{
+  monitor: Monitor;
+  alertDelivery: AlertDelivery | null;
+  alertDeliveries: AlertDelivery[];
+}> {
+  const { db, monitor, run } = options;
+  const nowMs = options.nowMs ?? Date.now();
+  const runAt = run.completedAt ?? run.createdAt;
+
+  let nextConsecutiveFailures = monitor.consecutiveFailures;
+  let nextIncidentOpen = monitor.incidentOpen;
+  let nextLastAlertedAt = monitor.lastAlertedAt;
+  let eventTypeToSend: AlertEventType | null = null;
+
+  if (run.status === "fail") {
+    nextConsecutiveFailures = monitor.consecutiveFailures + 1;
+    const flapThreshold = Math.max(1, monitor.flapThreshold || 2);
+    const cooldownMinutes = Math.max(0, monitor.cooldownMinutes ?? 30);
+    const lastAlertedMs = monitor.lastAlertedAt
+      ? Date.parse(monitor.lastAlertedAt)
+      : Number.NaN;
+    const cooldownElapsed =
+      !monitor.lastAlertedAt ||
+      !Number.isFinite(lastAlertedMs) ||
+      nowMs - lastAlertedMs >= cooldownMinutes * 60_000;
+
+    if (
+      nextConsecutiveFailures >= flapThreshold &&
+      (!monitor.incidentOpen || cooldownElapsed)
+    ) {
+      eventTypeToSend = "monitor.failed";
+      nextIncidentOpen = true;
+      nextLastAlertedAt = new Date(nowMs).toISOString();
+    }
+  } else if (run.status === "pass") {
+    nextConsecutiveFailures = 0;
+    if (monitor.incidentOpen) {
+      eventTypeToSend = "monitor.recovered";
+      nextIncidentOpen = false;
+    }
+  } else {
+    nextConsecutiveFailures = 0;
+  }
+
+  const updatedMonitor =
+    updateMonitorFlapState(db, monitor.id, {
+      status: run.status,
+      lastScore: run.score,
+      lastRunAt: runAt,
+      consecutiveFailures: nextConsecutiveFailures,
+      incidentOpen: nextIncidentOpen,
+      lastAlertedAt: nextLastAlertedAt,
+    }) ?? monitor;
+
+  const alertDeliveries: AlertDelivery[] = [];
+
+  if (eventTypeToSend !== null) {
+    const dispatchOptions = {
+      fetcher: options.fetcher,
+      allowLocalhost: options.allowLocalhost,
+      dnsLookup: options.dnsLookup,
+      retryDelaysMs: options.retryDelaysMs,
+      resendApiKey: options.resendApiKey,
+    };
+
+    if (updatedMonitor.workspaceId) {
+      const channels = listEnabledAlertChannelsForWorkspace(
+        db,
+        updatedMonitor.workspaceId,
+      );
+
+      for (const channel of channels) {
+        let decryptedConfig: Record<string, unknown>;
+        try {
+          decryptedConfig = decryptChannelConfig(
+            channel.configEncrypted,
+            updatedMonitor.workspaceId,
+            channel.id,
+            options.masterKey,
+          );
+        } catch {
+          const failedDelivery = createAlertDelivery(db, {
+            runId: run.id,
+            channelId: channel.id,
+            eventType: eventTypeToSend,
+            webhookUrl: channel.configMasked,
+            status: "failed",
+            httpStatus: null,
+            attemptCount: 1,
+            payload: {
+              event: eventTypeToSend,
+              error: "Failed to decrypt channel credentials",
+            },
+          });
+          alertDeliveries.push(failedDelivery);
+          continue;
+        }
+
+        const sent = await dispatchChannelAlert(
+          {
+            kind: channel.kind,
+            config: decryptedConfig,
+            eventType: eventTypeToSend,
+            monitor: updatedMonitor,
+            run,
+            channelName: channel.name,
+          },
+          dispatchOptions,
+        );
+
+        const delivery = createAlertDelivery(db, {
+          runId: run.id,
+          channelId: channel.id,
+          eventType: eventTypeToSend,
+          webhookUrl: channel.configMasked,
+          status: sent.status,
+          httpStatus: sent.httpStatus,
+          attemptCount: sent.attemptCount,
+          payload: sent.payload,
+        });
+        alertDeliveries.push(delivery);
+      }
+    }
+
+    if (updatedMonitor.webhookUrl) {
+      const sent = await dispatchChannelAlert(
+        {
+          kind: "webhook",
+          config: { url: updatedMonitor.webhookUrl },
+          eventType: eventTypeToSend,
+          monitor: updatedMonitor,
+          run,
+        },
+        dispatchOptions,
+      );
+
+      const delivery = createAlertDelivery(db, {
+        runId: run.id,
+        channelId: null,
+        eventType: eventTypeToSend,
+        webhookUrl: redactSensitiveUrl(updatedMonitor.webhookUrl),
+        status: sent.status,
+        httpStatus: sent.httpStatus,
+        attemptCount: sent.attemptCount,
+        payload: sent.payload,
+      });
+      alertDeliveries.push(delivery);
+    }
+  }
+
+  return {
+    monitor: updatedMonitor,
+    alertDelivery: alertDeliveries[0] ?? null,
+    alertDeliveries,
+  };
 }
 
 export function buildTerminalStreamEvent(run: AuditRun): AuditStreamEvent {
@@ -161,6 +341,9 @@ export function createAuditQueue(options: AuditQueueOptions): AuditQueue {
     allowLocalhost,
     fetcher,
     dnsLookup,
+    masterKey,
+    retryDelaysMs,
+    resendApiKey,
   } = options;
 
   const pollIntervalMs = Math.max(25, options.pollIntervalMs ?? 200);
@@ -250,6 +433,8 @@ export function createAuditQueue(options: AuditQueueOptions): AuditQueue {
           expectedCheckoutHost: requestOptions.expectedCheckoutHost ?? null,
           triggerSource: run.triggerSource,
           monitorId: run.monitorId,
+          workspaceId: run.workspaceId,
+          isPublic: run.isPublic,
         },
         {
           artifactsDir,
@@ -277,33 +462,25 @@ export function createAuditQueue(options: AuditQueueOptions): AuditQueue {
 
       let updatedMonitor: Monitor | null = null;
       let alertDelivery: AlertDelivery | null = null;
+      let alertDeliveries: AlertDelivery[] = [];
 
       if (completedRun.monitorId) {
         const existingMonitor = getMonitorById(db, completedRun.monitorId);
         if (existingMonitor) {
-          updatedMonitor =
-            updateMonitorOutcome(
-              db,
-              existingMonitor.id,
-              completedRun.status,
-              completedRun.score,
-              completedRun.createdAt,
-            ) ?? existingMonitor;
-
-          if (completedRun.status === "fail" && existingMonitor.webhookUrl) {
-            const sent = await sendFailureAlert(
-              existingMonitor.webhookUrl,
-              completedRun,
-              { fetcher, allowLocalhost, dnsLookup },
-            );
-            alertDelivery = createAlertDelivery(db, {
-              runId: completedRun.id,
-              webhookUrl: existingMonitor.webhookUrl,
-              status: sent.status,
-              httpStatus: sent.httpStatus,
-              payload: sent.payload,
-            });
-          }
+          const outcome = await evaluateMonitorRunOutcome({
+            db,
+            monitor: existingMonitor,
+            run: completedRun,
+            fetcher,
+            allowLocalhost,
+            dnsLookup,
+            masterKey,
+            retryDelaysMs,
+            resendApiKey,
+          });
+          updatedMonitor = outcome.monitor;
+          alertDelivery = outcome.alertDelivery;
+          alertDeliveries = outcome.alertDeliveries;
         }
       }
 
@@ -312,32 +489,27 @@ export function createAuditQueue(options: AuditQueueOptions): AuditQueue {
         monitor: updatedMonitor,
         run: completedRun,
         alertDelivery,
+        alertDeliveries,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const durationMs = Math.max(1, Date.now() - jobStartedMs);
       const failedRun = failAuditRun(db, run.id, message, durationMs);
 
-      if (run.monitorId) {
+      if (run.monitorId && failedRun) {
         const existingMonitor = getMonitorById(db, run.monitorId);
         if (existingMonitor) {
-          const runAt = failedRun?.completedAt ?? new Date().toISOString();
-          updateMonitorOutcome(db, existingMonitor.id, "fail", 0, runAt);
-
-          if (failedRun && existingMonitor.webhookUrl) {
-            const sent = await sendFailureAlert(
-              existingMonitor.webhookUrl,
-              failedRun,
-              { fetcher, allowLocalhost, dnsLookup },
-            );
-            createAlertDelivery(db, {
-              runId: failedRun.id,
-              webhookUrl: existingMonitor.webhookUrl,
-              status: sent.status,
-              httpStatus: sent.httpStatus,
-              payload: sent.payload,
-            });
-          }
+          await evaluateMonitorRunOutcome({
+            db,
+            monitor: existingMonitor,
+            run: failedRun,
+            fetcher,
+            allowLocalhost,
+            dnsLookup,
+            masterKey,
+            retryDelaysMs,
+            resendApiKey,
+          });
         }
       }
 
@@ -409,6 +581,8 @@ export function createAuditQueue(options: AuditQueueOptions): AuditQueue {
         expectedCheckoutHost: input.expectedCheckoutHost ?? null,
         triggerSource: "manual",
         monitorId: null,
+        workspaceId: null,
+        isPublic: true,
       });
 
       emitEvent({
@@ -435,6 +609,8 @@ export function createAuditQueue(options: AuditQueueOptions): AuditQueue {
         expectedCheckoutHost: monitor.expectedCheckoutHost,
         triggerSource,
         monitorId: monitor.id,
+        workspaceId: monitor.workspaceId,
+        isPublic: true,
       });
 
       emitEvent({
@@ -502,12 +678,14 @@ export function createAuditQueue(options: AuditQueueOptions): AuditQueue {
       }
 
       if (existing.jobStatus === "completed") {
+        const deliveries = listAlertDeliveriesByRunId(db, existing.id);
         return {
           monitor: existing.monitorId
             ? getMonitorById(db, existing.monitorId)
             : null,
           run: existing,
-          alertDelivery: getAlertDeliveryByRunId(db, existing.id),
+          alertDelivery: deliveries[0] ?? null,
+          alertDeliveries: deliveries,
         };
       }
 
@@ -567,12 +745,14 @@ export function createAuditQueue(options: AuditQueueOptions): AuditQueue {
             return;
           }
           if (latest.jobStatus === "completed") {
+            const deliveries = listAlertDeliveriesByRunId(db, latest.id);
             waiter.resolve({
               monitor: latest.monitorId
                 ? getMonitorById(db, latest.monitorId)
                 : null,
               run: latest,
-              alertDelivery: getAlertDeliveryByRunId(db, latest.id),
+              alertDelivery: deliveries[0] ?? null,
+              alertDeliveries: deliveries,
             });
           } else if (latest.jobStatus === "failed") {
             waiter.reject(new Error(latest.errorMessage ?? "Audit job failed"));

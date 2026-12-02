@@ -16,6 +16,11 @@ import type {
 import type { BrowserPool } from "./browser-pool.ts";
 import { generateShareSlug } from "./db.ts";
 import {
+  detectAntiBotChallenge,
+  detectEmbeddedCheckout,
+  type AntiBotChallengeDetectionResult,
+} from "./probes/embedded-checkout.ts";
+import {
   attachSsrfRouteInterceptor,
   isPrivateOrLoopbackIp,
   redactSensitiveUrl,
@@ -50,6 +55,8 @@ export interface RunAuditInput {
   expectedCheckoutHost?: string | null;
   triggerSource?: TriggerSource;
   monitorId?: string | null;
+  workspaceId?: string | null;
+  isPublic?: boolean;
 }
 
 export interface RunAuditOptions {
@@ -528,7 +535,23 @@ async function probeCheckoutClick(
       );
     }
 
-    await page.waitForTimeout(250);
+    const embeddedDeadline = Date.now() + 450;
+    let embedded = await detectEmbeddedCheckout(page);
+    while (!embedded.detected && Date.now() < embeddedDeadline) {
+      await page.waitForTimeout(80);
+      embedded = await detectEmbeddedCheckout(page);
+    }
+
+    if (embedded.detected) {
+      return makeCheck(
+        "checkout_handshake",
+        "Checkout Handshake Probe",
+        "pass",
+        `Embedded checkout mounted (${embedded.provider})`,
+        `Detected visible ${embedded.selector} on ${redactSensitiveUrl(page.url())}`,
+      );
+    }
+
     return makeCheck(
       "checkout_handshake",
       "Checkout Handshake Probe",
@@ -788,6 +811,11 @@ export async function runMoneyPathAudit(
       let desktopMainStatus: number | null = null;
       let desktopReachable = false;
       let desktopInspection: CtaInspectionResult | null = null;
+      let antiBotChallenge: AntiBotChallengeDetectionResult = {
+        detected: false,
+        provider: null,
+        selector: null,
+      };
 
       try {
         const mainRes = await desktopPage.goto(targetUrl, {
@@ -806,6 +834,16 @@ export async function runMoneyPathAudit(
           mainRes !== null &&
           desktopMainStatus !== null &&
           desktopMainStatus < 400;
+
+        if (mainRes !== null) {
+          antiBotChallenge = await detectAntiBotChallenge(desktopPage).catch(
+            () => ({
+              detected: false,
+              provider: null,
+              selector: null,
+            }),
+          );
+        }
 
         const desktopShotBytes = await desktopPage.screenshot({
           fullPage: false,
@@ -840,23 +878,51 @@ export async function runMoneyPathAudit(
       }
 
       if (desktopReachable) {
-        availabilityCheck = makeCheck(
-          "availability",
-          "Page Availability",
-          "pass",
-          `Target responded with HTTP ${desktopMainStatus}`,
-          storedTargetUrl,
-        );
+        if (antiBotChallenge.detected && desktopInspection?.found) {
+          availabilityCheck = makeCheck(
+            "availability",
+            "Page Availability",
+            "warn",
+            `Target loaded (HTTP ${desktopMainStatus}) with anti-bot challenge (${antiBotChallenge.provider})`,
+            `Blocked/gated by anti-bot challenge ${antiBotChallenge.selector} on ${storedTargetUrl}`,
+          );
+        } else if (antiBotChallenge.detected) {
+          availabilityCheck = makeCheck(
+            "availability",
+            "Page Availability",
+            "pass",
+            `Target responded with HTTP ${desktopMainStatus} (anti-bot challenge active)`,
+            `Blocked by anti-bot challenge: ${antiBotChallenge.provider} (${antiBotChallenge.selector})`,
+          );
+        } else {
+          availabilityCheck = makeCheck(
+            "availability",
+            "Page Availability",
+            "pass",
+            `Target responded with HTTP ${desktopMainStatus}`,
+            storedTargetUrl,
+          );
+        }
       } else if (!availabilityCheck!) {
-        availabilityCheck = makeCheck(
-          "availability",
-          "Page Availability",
-          "fail",
-          desktopMainStatus !== null
-            ? `Page returned HTTP ${desktopMainStatus}`
-            : "No HTTP response received",
-          storedTargetUrl,
-        );
+        if (antiBotChallenge.detected) {
+          availabilityCheck = makeCheck(
+            "availability",
+            "Page Availability",
+            "warn",
+            `HTTP ${desktopMainStatus ?? "ERR"} — blocked by anti-bot challenge (${antiBotChallenge.provider})`,
+            `${storedTargetUrl} (${antiBotChallenge.selector})`,
+          );
+        } else {
+          availabilityCheck = makeCheck(
+            "availability",
+            "Page Availability",
+            "fail",
+            desktopMainStatus !== null
+              ? `Page returned HTTP ${desktopMainStatus}`
+              : "No HTTP response received",
+            storedTargetUrl,
+          );
+        }
       }
 
       options.onStep?.(
@@ -865,33 +931,67 @@ export async function runMoneyPathAudit(
       );
 
       if (!desktopReachable || !desktopInspection) {
-        ctaDesktopCheck = makeCheck(
-          "cta_desktop",
-          "Desktop CTA Visibility",
-          "fail",
-          "Skipped because landing page was unavailable",
-        );
-        handshakeCheck = makeCheck(
-          "checkout_handshake",
-          "Checkout Handshake Probe",
-          "fail",
-          "Skipped because landing page was unavailable",
-        );
+        if (antiBotChallenge.detected) {
+          ctaDesktopCheck = makeCheck(
+            "cta_desktop",
+            "Desktop CTA Visibility",
+            "warn",
+            `Blocked by anti-bot challenge (${antiBotChallenge.provider})`,
+            `Detected ${antiBotChallenge.selector} preventing CTA inspection`,
+          );
+          handshakeCheck = makeCheck(
+            "checkout_handshake",
+            "Checkout Handshake Probe",
+            "warn",
+            `Blocked by anti-bot challenge (${antiBotChallenge.provider})`,
+            `Skipped checkout probe due to ${antiBotChallenge.selector}`,
+          );
+        } else {
+          ctaDesktopCheck = makeCheck(
+            "cta_desktop",
+            "Desktop CTA Visibility",
+            "fail",
+            "Skipped because landing page was unavailable",
+          );
+          handshakeCheck = makeCheck(
+            "checkout_handshake",
+            "Checkout Handshake Probe",
+            "fail",
+            "Skipped because landing page was unavailable",
+          );
+        }
       } else if (!desktopInspection.found) {
-        ctaDesktopCheck = makeCheck(
-          "cta_desktop",
-          "Desktop CTA Visibility",
-          "fail",
-          input.ctaText
-            ? `No CTA found matching "${input.ctaText}"`
-            : "No checkout or signup CTA button found",
-        );
-        handshakeCheck = makeCheck(
-          "checkout_handshake",
-          "Checkout Handshake Probe",
-          "fail",
-          "No desktop CTA available to probe",
-        );
+        if (antiBotChallenge.detected) {
+          ctaDesktopCheck = makeCheck(
+            "cta_desktop",
+            "Desktop CTA Visibility",
+            "warn",
+            `Blocked by anti-bot challenge (${antiBotChallenge.provider}) — CTA inaccessible`,
+            `Detected ${antiBotChallenge.selector} instead of checkout CTA`,
+          );
+          handshakeCheck = makeCheck(
+            "checkout_handshake",
+            "Checkout Handshake Probe",
+            "warn",
+            `Blocked by anti-bot challenge (${antiBotChallenge.provider})`,
+            `Checkout click probe skipped due to ${antiBotChallenge.selector}`,
+          );
+        } else {
+          ctaDesktopCheck = makeCheck(
+            "cta_desktop",
+            "Desktop CTA Visibility",
+            "fail",
+            input.ctaText
+              ? `No CTA found matching "${input.ctaText}"`
+              : "No checkout or signup CTA button found",
+          );
+          handshakeCheck = makeCheck(
+            "checkout_handshake",
+            "Checkout Handshake Probe",
+            "fail",
+            "No desktop CTA available to probe",
+          );
+        }
       } else if (!desktopInspection.visible) {
         ctaDesktopCheck = makeCheck(
           "cta_desktop",
@@ -1055,19 +1155,39 @@ export async function runMoneyPathAudit(
       }
 
       if (!desktopReachable || !mobileInspection) {
-        ctaMobileCheck = makeCheck(
-          "cta_mobile",
-          "Mobile CTA & Occlusion (390x844)",
-          "fail",
-          "Mobile viewport audit failed to complete",
-        );
+        if (antiBotChallenge.detected) {
+          ctaMobileCheck = makeCheck(
+            "cta_mobile",
+            "Mobile CTA & Occlusion (390x844)",
+            "warn",
+            `Blocked by anti-bot challenge (${antiBotChallenge.provider})`,
+            `Mobile check skipped due to ${antiBotChallenge.selector}`,
+          );
+        } else {
+          ctaMobileCheck = makeCheck(
+            "cta_mobile",
+            "Mobile CTA & Occlusion (390x844)",
+            "fail",
+            "Mobile viewport audit failed to complete",
+          );
+        }
       } else if (!mobileInspection.found) {
-        ctaMobileCheck = makeCheck(
-          "cta_mobile",
-          "Mobile CTA & Occlusion (390x844)",
-          "fail",
-          "CTA missing on mobile viewport (390x844)",
-        );
+        if (antiBotChallenge.detected) {
+          ctaMobileCheck = makeCheck(
+            "cta_mobile",
+            "Mobile CTA & Occlusion (390x844)",
+            "warn",
+            `Blocked by anti-bot challenge (${antiBotChallenge.provider}) — CTA inaccessible`,
+            `Detected ${antiBotChallenge.selector} on page`,
+          );
+        } else {
+          ctaMobileCheck = makeCheck(
+            "cta_mobile",
+            "Mobile CTA & Occlusion (390x844)",
+            "fail",
+            "CTA missing on mobile viewport (390x844)",
+          );
+        }
       } else if (!mobileInspection.visible) {
         ctaMobileCheck = makeCheck(
           "cta_mobile",
@@ -1103,12 +1223,21 @@ export async function runMoneyPathAudit(
 
       // 3. Pricing Check
       if (!desktopReachable || !desktopInspection) {
-        pricingCheck = makeCheck(
-          "pricing",
-          "Pricing Visibility",
-          "fail",
-          "Pricing could not be checked because page failed to load",
-        );
+        if (antiBotChallenge.detected) {
+          pricingCheck = makeCheck(
+            "pricing",
+            "Pricing Visibility",
+            "warn",
+            `Pricing obscured by anti-bot challenge (${antiBotChallenge.provider})`,
+          );
+        } else {
+          pricingCheck = makeCheck(
+            "pricing",
+            "Pricing Visibility",
+            "fail",
+            "Pricing could not be checked because page failed to load",
+          );
+        }
       } else if (input.expectedPrice && input.expectedPrice.trim()) {
         const desktopFound = desktopInspection.expectedPriceFound === true;
         const mobileFound = mobileInspection?.expectedPriceFound === true;
@@ -1126,6 +1255,13 @@ export async function runMoneyPathAudit(
             "warn",
             `Expected price "${input.expectedPrice.trim()}" visible on only one viewport`,
           );
+        } else if (antiBotChallenge.detected) {
+          pricingCheck = makeCheck(
+            "pricing",
+            "Pricing Visibility",
+            "warn",
+            `Expected price "${input.expectedPrice.trim()}" obscured by anti-bot challenge (${antiBotChallenge.provider})`,
+          );
         } else {
           pricingCheck = makeCheck(
             "pricing",
@@ -1136,14 +1272,27 @@ export async function runMoneyPathAudit(
         }
       } else {
         const detected = desktopInspection.detectedPrices;
-        pricingCheck = makeCheck(
-          "pricing",
-          "Pricing Visibility",
-          "pass",
-          detected.length > 0
-            ? `Detected pricing text: ${detected.join(", ")}`
-            : "No expected price rule configured",
-        );
+        if (
+          detected.length === 0 &&
+          antiBotChallenge.detected &&
+          !desktopInspection.found
+        ) {
+          pricingCheck = makeCheck(
+            "pricing",
+            "Pricing Visibility",
+            "warn",
+            `Pricing hidden behind anti-bot challenge (${antiBotChallenge.provider})`,
+          );
+        } else {
+          pricingCheck = makeCheck(
+            "pricing",
+            "Pricing Visibility",
+            "pass",
+            detected.length > 0
+              ? `Detected pricing text: ${detected.join(", ")}`
+              : "No expected price rule configured",
+          );
+        }
       }
 
       // 4. Console & Network Health
@@ -1195,6 +1344,7 @@ export async function runMoneyPathAudit(
 
       return {
         id: runId,
+        workspaceId: input.workspaceId ?? null,
         monitorId: input.monitorId ?? null,
         targetUrl: storedTargetUrl,
         triggerSource: input.triggerSource ?? "manual",
@@ -1210,6 +1360,7 @@ export async function runMoneyPathAudit(
         traceArtifact,
         errorMessage: null,
         shareSlug,
+        isPublic: input.isPublic ?? true,
         startedAt: startedAtIso,
         completedAt: completedAtIso,
         createdAt: completedAtIso,
