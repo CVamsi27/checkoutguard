@@ -139,6 +139,27 @@
 
 ---
 
+## Post-`v1.0` Roadmap & RevPulse Convergence (`v1.0.1` → `v2.0`)
+
+Beyond completing Phases 1–4 above (`test/*.test.ts`, Playwright `1.63.0`, `src/server/auditor.ts`, `src/server/worker.ts`), CheckoutGuard's long-term trajectory pairs standalone CI checkout gating with native convergence into [**RevPulse**](https://github.com/CVamsi27/revpulse).
+
+### `v1.0.1` — Dependency Hygiene & Containerized Worker Packaging
+- Review and merge open Dependabot PR `checkoutguard#1` (`@hono/node-server` `1.19.19 -> 2.1.6`) with `npm run typecheck && npm test && npm run build` passing.
+- Ship reproducible Docker packaging (`worker` script `node src/server/worker.ts` + pinned Playwright Chromium binaries) and health checks for regional probe runners.
+
+### `v1.1.0` — CI Preview Deploy Gate (`checkoutguard check`) & Trace Viewer
+- Add a headless CLI subcommand (`checkoutguard check --url <preview-url>`) designed for GitHub Actions pull-request gates, failing PR merges if pricing tiers fail to render, checkout buttons are obscured, or Stripe/Razorpay handoffs return `>= 400`.
+- Bundle inspectable Playwright `.zip` failure traces and before/after DOM diffs directly inside audit run history.
+
+### `v1.2.0` — Native RevPulse Convergence
+- Integrate CheckoutGuard probe workers directly as RevPulse's headless multi-step checkout layer (`src/server/auditor.ts` -> RevPulse correlated incident scoring), uniting frontend checkout probes with backend webhook replay and entitlement drift in one control plane.
+
+### `v2.0.0` — Global Synthetic POP Mesh & Visual Pricing Regression
+- Autonomous multi-region PoP workers (`us-east`, `eu-central`, `ap-south`) enforcing 2-of-3 quorum before paging on checkout outages.
+- Automated screenshot diffing on pricing cards and modal checkout dialogs, plus optional post-checkout RUM funnel drop-off alerts.
+
+---
+
 ## Related Documents
 
 - [01 — Product Spec & User Flows](./01-product-spec.md)
